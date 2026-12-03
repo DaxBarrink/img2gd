@@ -31,6 +31,8 @@ Usage:
 import argparse
 import base64
 import gzip
+import math
+import re
 import sys
 import xml.sax.saxutils as saxutils
 
@@ -93,7 +95,8 @@ SHAPES = {
     "heart":         (3623, _heart,    (0, 90, 180, 270)),
 }
 
-MIN_SHAPE_AREA = 12         # don't shape-fit tiny regions
+MIN_SHAPE_AREA = 12
+MIN_ATLAS_AREA = 40  # smaller regions stay on the rect/analytic path         # don't shape-fit tiny regions
 MIN_RECT_SAVINGS = 3        # shape must replace at least this many rects
 DEFAULT_TOLERANCE = 0.15    # max fraction of cells a shape may miss / overrun
 
@@ -175,7 +178,7 @@ def auto_background(img: Image.Image) -> tuple | None:
 
 
 def to_grid(img: Image.Image, width: int, resample: int):
-    """Downscale to a width-by-height grid; returns (indices, palette, opaque)."""
+    """Downscale to a width-by-height grid; returns (indices, palette, opaque, small_rgb)."""
     w, h = img.size
     height = max(1, round(h * width / w))
     small = img.resize((width, height), resample)
@@ -191,7 +194,7 @@ def to_grid(img: Image.Image, width: int, resample: int):
 
     indices = list(quant.tobytes())
     opaq = [a >= args_alpha for a in alpha.tobytes()]
-    return width, height, indices, colors, opaq
+    return width, height, indices, colors, opaq, rgb
 
 
 def smooth(indices, width, height, opaq, passes: int):
@@ -309,6 +312,48 @@ def find_components(indices, opaq, width, height):
     return comps
 
 
+def find_regions(indices, colors, opaq, width, height, tol=60):
+    """Connected regions of SIMILAR-colored opaque cells (RGB distance <= tol).
+    Unlike exact-color components, these stay whole across noisy or gradient
+    areas, which is what texture fitting needs."""
+    lab = [None] * (width * height)
+    regions = []
+    for start in range(width * height):
+        if lab[start] is not None or not opaq[start]:
+            continue
+        lab[start] = len(regions)
+        stack = [start]
+        cells = []
+        minx = miny = 10 ** 9
+        maxx = maxy = -1
+        counts = {}
+        while stack:
+            i = stack.pop()
+            cells.append(i)
+            c = indices[i]
+            counts[c] = counts.get(c, 0) + 1
+            x, y = i % width, i // width
+            minx = min(minx, x); maxx = max(maxx, x)
+            miny = min(miny, y); maxy = max(maxy, y)
+            for n in (i - 1, i + 1, i - width, i + width):
+                if 0 <= n < width * height and lab[n] is None and opaq[n]:
+                    dr = colors[indices[n]][0] - colors[c][0]
+                    dg = colors[indices[n]][1] - colors[c][1]
+                    db = colors[indices[n]][2] - colors[c][2]
+                    if dr * dr + dg * dg + db * db <= tol * tol:
+                        lab[n] = len(regions)
+                        stack.append(n)
+        cellset = set(cells)
+        bw, bh = maxx - minx + 1, maxy - miny + 1
+        regions.append({
+            "color": max(counts, key=counts.get),
+            "cells": cellset, "area": len(cells),
+            "bx": minx, "by": miny, "bw": bw, "bh": bh,
+            "fills_bbox": len(cellset) == bw * bh,
+        })
+    return regions
+
+
 def count_runs(width, comp):
     """Number of horizontal runs among the component's cells per row - a
     cheap proxy for how many rectangles the greedy merge will need."""
@@ -355,8 +400,224 @@ def best_shape_for(comp, width, tolerance):
     return best[1], best[2], best[3]
 
 
+# ------------------------------------------------------------------
+# Texture-atlas support: score the game's REAL object sprites against
+# image regions (requires the GD "Resources" folder, which ships with
+# the game: *.plist sprite sheets + *.png atlases).
+# ------------------------------------------------------------------
+
+
+def _parse_rect(v):
+    if isinstance(v, (list, tuple)):
+        return [int(float(x)) for x in v[:4]]
+    nums = re.findall(r"-?\d+(?:\.\d+)?", str(v))
+    return [int(float(x)) for x in nums[:4]]
+
+
+def load_atlas(resources_dir, id_filter=None, log=print):
+    """Load object sprites from all cocos2d sprite sheets in a Resources
+    folder. Returns {object_id: RGBA Image}."""
+    import glob
+    import os
+    import plistlib
+
+    sprites = {}
+    for pl in sorted(glob.glob(os.path.join(resources_dir, "*.plist"))):
+        png = os.path.splitext(pl)[0] + ".png"
+        if not os.path.exists(png):
+            continue
+        try:
+            with open(pl, "rb") as fh:
+                data = plistlib.load(fh)
+        except Exception as exc:
+            log(f"  atlas skip {os.path.basename(pl)}: {exc}")
+            continue
+        frames = data.get("frames", data) if isinstance(data, dict) else {}
+        if not isinstance(frames, dict):
+            continue
+        try:
+            sheet = Image.open(png).convert("RGBA")
+        except Exception:
+            continue
+        found = 0
+        for name, info in frames.items():
+            m = re.match(r"^(\d+)_.+?\.png$", str(name))
+            if not m or not isinstance(info, dict):
+                continue
+            oid = int(m.group(1))
+            if id_filter and oid not in id_filter:
+                continue
+            rect = info.get("frame", info.get("textureRect"))
+            if rect is None:
+                continue
+            v = _parse_rect(rect)
+            if len(v) < 4:
+                continue
+            x, y, w, h = v
+            if w <= 0 or h <= 0:
+                continue
+            try:
+                spr = sheet.crop((x, y, x + w, y + h))
+                if info.get("rotated", info.get("textureRotated", False)):
+                    spr = spr.transpose(Image.Transpose.ROTATE_90)
+            except Exception:
+                continue
+            prev = sprites.get(oid)
+            base_frame = str(name).endswith("_001.png")
+            better = prev is None or (
+                base_frame and not prev[1]
+            ) or (
+                base_frame == prev[1]
+                and spr.width * spr.height > prev[0].width * prev[0].height
+            )
+            if better:
+                sprites[oid] = (spr, base_frame)
+                found += 1
+        if found:
+            log(f"  {os.path.basename(pl)}: {found} object sprites")
+    return {oid: s for oid, (s, _) in sprites.items()}
+
+
+def parse_id_ranges(spec):
+    ids = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            ids.update(range(int(lo), int(hi) + 1))
+        elif part:
+            ids.add(int(part))
+    return ids
+
+
+def atlas_fit_regions(regions, indices, colors, opaq, width, height, atlas,
+                      tolerance, limit, log=print):
+    """For each region, score atlas sprites against the region's interior
+    cells and keep the sprite that beats a flat fill of the region's mean
+    color. Errors are computed at grid-cell resolution (a downscaled thumbnail
+    erases exactly the structure that makes textured sprites win) and the
+    sprite is fitted with a per-channel gain, which is exactly the freedom the
+    game's tint channel gives it in-game. Returns (claimed_cells, placements)
+    where each placement carries the fitted tint channel RGB (or None to use
+    the sprite as-is)."""
+    import numpy as np
+
+    stats = {}
+    for oid, spr in atlas.items():
+        if spr.width < 2 or spr.height < 2:
+            continue
+        a = np.asarray(spr, dtype=np.uint8)
+        opaque = a[..., 3] >= 100
+        frac = float(opaque.mean())
+        if frac < 0.05:
+            continue
+        stats[oid] = (spr.width / spr.height, frac)
+
+    claimed = set()
+    placements = []
+    n_eval = 0
+    for comp in regions:
+        if comp["area"] < MIN_ATLAS_AREA or comp["fills_bbox"]:
+            continue
+        if count_runs(width, comp) < MIN_RECT_SAVINGS:
+            continue
+        bx, by, bw, bh = comp["bx"], comp["by"], comp["bw"], comp["bh"]
+        aspect = bw / bh
+        region_frac = comp["area"] / (bw * bh)
+
+        cands = [
+            oid for oid, (asp, frac) in stats.items()
+            if abs(math.log(asp / aspect)) < 0.6
+            and abs(frac - region_frac) < 0.35
+        ]
+        if not cands:
+            continue
+        if len(cands) > limit:
+            cands = cands[:limit]
+        n_eval += len(cands)
+
+        mask = np.zeros((bh, bw), dtype=bool)
+        target = np.zeros((bh, bw, 3), dtype=np.float32)
+        for y in range(bh):
+            row = (by + y) * width
+            for x in range(bw):
+                i = row + bx + x
+                target[y, x] = colors[indices[i]]
+                if opaq[i]:
+                    mask[y, x] = True
+        interior = mask.copy()
+        interior[1:, :] &= mask[:-1, :]
+        interior[:-1, :] &= mask[1:, :]
+        interior[:, 1:] &= mask[:, :-1]
+        interior[:, :-1] &= mask[:, 1:]
+        if interior.sum() < 4:
+            continue
+        mean_rgb = target[mask].mean(axis=0)
+        rect_err = float(np.abs(target - mean_rgb)[interior].mean())
+
+        best = None
+        for oid in cands:
+            s = np.asarray(
+                atlas[oid].convert("RGBA").resize(
+                    (bw, bh), Image.Resampling.BOX
+                ),
+                dtype=np.float32,
+            )
+            sup_a = s[..., 3] >= 100
+            n_a = int(sup_a.sum())
+            if n_a == 0:
+                continue
+            uncovered = float((mask & ~sup_a).sum()) / float(mask.sum())
+            if uncovered > tolerance:
+                continue
+            misplaced = float((sup_a & ~mask).sum()) / n_a
+            if misplaced > tolerance:
+                continue
+            core = interior & sup_a
+            if not core.any():
+                continue
+            rgb = s[..., :3]
+            tint = np.empty_like(rgb)
+            gains = []
+            for c in range(3):
+                denom = float((rgb[..., c][core] ** 2).sum())
+                g = float((target[..., c][core] * rgb[..., c][core]).sum() / denom) \
+                    if denom > 1e-6 else 1.0
+                gains.append(g)
+                tint[..., c] = rgb[..., c] * g
+            err_tint = float(np.abs(target - tint)[core].mean())
+            err_asis = float(np.abs(target - rgb)[core].mean())
+            if err_tint <= err_asis:
+                err, tinted = err_tint, True
+                chan = tuple(min(255, max(0, round(g * 255))) for g in gains)
+            else:
+                err, tinted, chan = err_asis, False, None
+            score = err + 10.0 * (uncovered + misplaced)
+            if best is None or score < best[0]:
+                best = (score, oid, err, tinted, chan)
+
+        if best is None:
+            continue
+        score, oid, err, tinted, chan = best
+        if score >= rect_err:
+            continue
+        placements.append({
+            "oid": oid, "comp": comp, "tinted": tinted, "channel": chan,
+            "err": err, "rect_err": rect_err,
+        })
+        claimed |= comp["cells"]
+
+    if placements:
+        log(
+            f"  atlas fit: {len(placements)} regions replaced by textured "
+            f"objects ({n_eval} sprite evaluations)"
+        )
+    return claimed, placements
+
+
 def build_inner_string(indices, colors, opaq, width, height, obj_id, channel_start,
-                       max_scale, use_shapes, tolerance):
+                       max_scale, use_shapes, tolerance, atlas=None,
+                       atlas_limit=300):
     used = set(indices)
     channels = []
     seen = {}
@@ -366,14 +627,46 @@ def build_inner_string(indices, colors, opaq, width, height, obj_id, channel_sta
             seen[i] = ch
             channels.append(f"1_{c[0]}_2_{c[1]}_3_{c[2]}_6_{ch}_7_1_8_1")
 
-    color_str = "|".join(channels)
-    parts = [f"kA13,0,kA15,0,kA16,0,kA18,0,kS38,{color_str}"]
-
     n_shapes = 0
     shape_objects = []
     claimed = set()
+    extra_channels = {}
     if use_shapes:
-        for comp in find_components(indices, opaq, width, height):
+        comps = find_components(indices, opaq, width, height)
+
+        if atlas is not None:
+            regions = find_regions(indices, colors, opaq, width, height)
+            _, tex = atlas_fit_regions(
+                regions, indices, colors, opaq, width, height, atlas,
+                tolerance, atlas_limit
+            )
+            for p in tex:
+                comp = p["comp"]
+                bx, by, bw, bh = comp["bx"], comp["by"], comp["bw"], comp["bh"]
+                gx = bx * BLOCK + (BLOCK // 2) * bw
+                gy = GROUND_Y + BLOCK * (height - by) - (BLOCK // 2) * bh
+                obj = f"1,{p['oid']},2,{gx},3,{gy}"
+                chan = p["channel"]
+                if chan is not None:
+                    if chan not in extra_channels:
+                        extra_channels[chan] = channel_start + len(channels) + len(extra_channels)
+                    obj += f",21,{extra_channels[chan]}"
+                obj += ",25,-1"
+                if bw > 1:
+                    obj += f",128,{fmt_scale(bw)}"
+                if bh > 1:
+                    obj += f",129,{fmt_scale(bh)}"
+                shape_objects.append(obj)
+                claimed |= comp["cells"]
+                n_shapes += 1
+            for rgb, ch in extra_channels.items():
+                channels.append(
+                    f"1_{rgb[0]}_2_{rgb[1]}_3_{rgb[2]}_6_{ch}_7_1_8_1"
+                )
+
+        for idx, comp in enumerate(comps):
+            if comp["cells"] & claimed:
+                continue
             if comp["area"] < MIN_SHAPE_AREA or comp["fills_bbox"]:
                 continue
             if count_runs(width, comp) < MIN_RECT_SAVINGS:
@@ -400,6 +693,9 @@ def build_inner_string(indices, colors, opaq, width, height, obj_id, channel_sta
     for i in claimed:
         work_opaq[i] = False
     rects = merge_rectangles(indices, work_opaq, width, height, max_scale)
+
+    color_str = "|".join(channels)
+    parts = [f"kA13,0,kA15,0,kA16,0,kA18,0,kS38,{color_str}"]
     objects = list(shape_objects)
     for (x_img, y_img, w, h, color) in rects:
         ch = seen[color]
@@ -413,9 +709,7 @@ def build_inner_string(indices, colors, opaq, width, height, obj_id, channel_sta
             obj += f",129,{fmt_scale(h)}"
         objects.append(obj)
     parts.extend(objects)
-    used_channels = {seen[c] for (_, _, _, _, c) in rects} | \
-                    {seen[indices[i]] for i in claimed}
-    return ";".join(parts), len(objects), len(used_channels), colors, seen, n_shapes
+    return ";".join(parts), len(objects), len(channels), colors, seen, n_shapes
 
 
 def main():
@@ -437,6 +731,12 @@ def main():
                    help="disable shape fitting (squares only)")
     p.add_argument("--shape-tolerance", type=float, default=DEFAULT_TOLERANCE,
                    help="max fraction of a region a fitted shape may miss/overrun (default 0.15; higher = more shapes, less exact)")
+    p.add_argument("--assets", metavar="DIR",
+                   help="path to the GD 'Resources' folder; scores the game's REAL object sprites against each region (requires numpy)")
+    p.add_argument("--assets-limit", type=int, default=300,
+                   help="max atlas sprites evaluated per region (default 300)")
+    p.add_argument("--assets-ids", metavar="RANGES",
+                   help="restrict atlas objects, e.g. '1-500,3621-3629'")
     p.add_argument("--name", default="Image Level", help="level name")
     p.add_argument("--author", default="img2gdlvl", help="creator name")
     p.add_argument("--desc", default="", help="level description")
@@ -477,14 +777,23 @@ def main():
 
     resample = {"box": Image.Resampling.BOX, "nearest": Image.Resampling.NEAREST,
                 "lanczos": Image.Resampling.LANCZOS}[args.resample]
-    width, height, indices, colors, opaq = to_grid(img, args.width, resample)
+    width, height, indices, colors, opaq, _small_rgb = to_grid(img, args.width, resample)
 
     if args.smooth > 0:
         indices = smooth(indices, width, height, opaq, args.smooth)
 
+    atlas = None
+    if args.assets:
+        id_filter = parse_id_ranges(args.assets_ids) if args.assets_ids else None
+        print(f"loading atlas from {args.assets}")
+        atlas = load_atlas(args.assets, id_filter)
+        if not atlas:
+            print("warning: no object sprites found in atlas folder; continuing without", file=sys.stderr)
+
     inner, n_objects, n_channels, colors, seen, n_shapes = build_inner_string(
         indices, colors, opaq, width, height, args.object_id, args.channel_start,
-        args.max_scale, not args.no_shapes, args.shape_tolerance
+        args.max_scale, not args.no_shapes, args.shape_tolerance,
+        atlas=atlas, atlas_limit=args.assets_limit
     )
     n_cells = sum(opaq)
 
@@ -503,7 +812,7 @@ def main():
     aspect_h = height * BLOCK
     print(f"grid      : {width} x {height} blocks  ({aspect_w} x {aspect_h} GD units)")
     print(f"objects   : {n_objects}  ({n_cells} cells merged, {n_cells / max(1, n_objects):.1f} cells/object; {n_shapes} shape-fitted)")
-    print(f"channels  : {n_channels} (ids {args.channel_start}..{args.channel_start + len(colors) - 1})")
+    print(f"channels  : {n_channels} (ids {args.channel_start}..{args.channel_start + n_channels - 1})")
     print(f"written   : {out}")
     print("import    : GD 2.209+ -> editor -> pause menu -> import level, pick this file")
 

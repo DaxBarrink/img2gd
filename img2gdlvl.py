@@ -75,24 +75,17 @@ def _hexagon(u, v):
         return abs(u - 0.5) <= 2 * v
     return abs(u - 0.5) <= 2 * (1 - v)
 
-def _heart(u, v):
-    x, y = u - 0.5, v
-    if (x + 0.25) ** 2 + (y - 0.3) ** 2 <= 0.26 ** 2:
-        return True
-    if (x - 0.25) ** 2 + (y - 0.3) ** 2 <= 0.26 ** 2:
-        return True
-    if 0.3 <= y <= 0.95 and abs(x) <= 0.49 * (0.95 - y) / 0.57:
-        return True
-    return False
-
+# (object_id, inside test, rotations, max bbox aspect ratio). Shapes that
+# still look right when stretched (squares -> rectangles, circles -> ellipses)
+# have no cap; everything else is skipped for elongated regions, because a
+# stretched/rotated heart or triangle reads as a glitch, not a shape.
 SHAPES = {
-    "square":        (3627, _square,   (0,)),
-    "circle":        (3621, _circle,   (0,)),
-    "hollow circle": (3622, _ring,     (0,)),
-    "triangle":      (3628, _triangle, (0, 90, 180, 270)),
-    "diamond":       (3624, _diamond,  (0,)),
-    "hexagon":       (3629, _hexagon,  (0, 90)),
-    "heart":         (3623, _heart,    (0, 90, 180, 270)),
+    "square":        (3627, _square,   (0,), None),
+    "circle":        (3621, _circle,   (0,), None),
+    "hollow circle": (3622, _ring,     (0,), None),
+    "triangle":      (3628, _triangle, (0, 90, 180, 270), 2.5),
+    "diamond":       (3624, _diamond,  (0,), 2.0),
+    "hexagon":       (3629, _hexagon,  (0, 90), 2.0),
 }
 
 MIN_SHAPE_AREA = 12
@@ -376,7 +369,10 @@ def best_shape_for(comp, width, tolerance):
     comp_local = {(i % width - bx, i // width - by) for i in comp["cells"]}
     area = comp["area"]
     best = None
-    for name, (obj_id, inside, rotations) in SHAPES.items():
+    bbox_aspect = max(bw, bh) / min(bw, bh)
+    for name, (obj_id, inside, rotations, max_aspect) in SHAPES.items():
+        if max_aspect is not None and bbox_aspect > max_aspect:
+            continue
         for rot in rotations:
             shape_cells = set()
             for iy in range(bh):
@@ -527,7 +523,7 @@ def atlas_fit_regions(regions, indices, colors, opaq, width, height, atlas,
 
         cands = [
             oid for oid, (asp, frac) in stats.items()
-            if abs(math.log(asp / aspect)) < 0.6
+            if abs(math.log(asp / aspect)) < 0.3
             and abs(frac - region_frac) < 0.35
         ]
         if not cands:

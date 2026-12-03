@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""img2gdlvl - convert an image into a Geometry Dash level (.gdlvl) made of blocks.
+
+Pipeline (tuned for the best visual fidelity per object placed):
+  1. Load image as RGBA; alpha < threshold -> empty cell (no object).
+  2. Optional background removal (auto-detected corner color, or forced hex color).
+  3. Downscale to a block grid: each pixel becomes one 30x30 grid cell.
+  4. Color quantization (median cut, no dithering) into N flat palette colors,
+     so the level uses N color channels instead of one per pixel - this is the
+     single biggest performance win in GD (triggers/Channels are cheap, unique
+     colors per object are not).
+  5. Optional mode-filter smoothing to kill single-pixel noise.
+  6. Emit one block per opaque cell, colored via its palette channel
+     (object key 21 = Main Color Channel ID).
+  7. Wrap the object string into the official 2.2 container:
+     inner string -> gzip -> URL-safe base64 -> k4 of a plist -> gzip -> URL-safe
+     base64  ==  .gdlvl  (importable via the editor's built-in import, GD 2.209+).
+
+Output coordinates: block size 30 units, column 0 centered at x=15, the bottom
+row rests on the ground (ground line at y=105, so bottom-row centers y=120).
+
+Requires: Pillow  (pip install Pillow)
+
+Usage:
+  python img2gdlvl.py input.png [-o output.gdlvl] [--width 150] [--colors 96]
+"""
+
+import argparse
+import base64
+import gzip
+import sys
+import xml.sax.saxutils as saxutils
+
+from PIL import Image
+
+BLOCK = 30          # GD grid units per cell
+GROUND_Y = 105      # world Y of the ground line (first solid row center = GROUND_Y + BLOCK//2)
+X0 = 15             # center X of column 0
+FIRST_CUSTOM_CHANNEL = 1006  # 1000-1005 are reserved default channels (BG, ground, line, 3DL, obj, obj2)
+MAX_OBJECTS_WARN = 60000
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii")
+
+
+def encode_inner(inner: str) -> str:
+    return b64url(gzip.compress(inner.encode("utf-8"), mtime=0))
+
+
+def build_gdlvl(inner: str, name: str, desc: str, author: str) -> str:
+    """Wrap a raw inner level string into the official .gdlvl container."""
+    k4 = encode_inner(inner)
+    k3 = base64.b64encode(desc.encode("utf-8")).decode("ascii")
+    name_esc = saxutils.escape(name)
+    author_esc = saxutils.escape(author)
+    plist = (
+        '<?xml version="1.0"?>'
+        '<plist version="1.0" gjver="2.0">'
+        "<dict>"
+        "<k>kCEK</k><i>4</i>"
+        f"<k>k2</k><s>{name_esc}</s>"
+        f"<k>k3</k><s>{k3}</s>"
+        f"<k>k4</k><s>{k4}</s>"
+        f"<k>k5</k><s>{author_esc}</s>"
+        "<k>k16</k><i>1</i>"
+        "<k>k21</k><i>2</i>"
+        "<k>k48</k><i>1260</i>"
+        "<k>k50</k><i>45</i>"
+        "<k>k80</k><i>22</i>"
+        "<k>k101</k><i>0</i>"
+        "<k>kI1</k><i>0</i>"
+        "<k>kI2</k><i>0</i>"
+        "<k>kI3</k><i>1</i>"
+        "</dict>"
+        "</plist>"
+    )
+    return b64url(gzip.compress(plist.encode("utf-8"), mtime=0))
+
+
+def remove_background(img: Image.Image, color, tolerance: int) -> Image.Image:
+    """Mark pixels near `color` (r,g,b) as transparent."""
+    img = img.convert("RGBA")
+    px = img.load()
+    w, h = img.size
+    r0, g0, b0 = color
+    t2 = tolerance * tolerance
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = px[x, y]
+            dr, dg, db = r - r0, g - g0, b - b0
+            if dr * dr + dg * dg + db * db <= t2:
+                px[x, y] = (0, 0, 0, 0)
+    return img
+
+
+def auto_background(img: Image.Image) -> tuple | None:
+    """Return the corner color if all four corners roughly agree, else None."""
+    w, h = img.size
+    pts = [(2, 2), (w - 3, 2), (2, h - 3), (w - 3, h - 3)]
+    corners = [img.getpixel(p)[:3] for p in pts]
+    base = corners[0]
+    for c in corners[1:]:
+        if sum((a - b) ** 2 for a, b in zip(base, c)) > 900:
+            return None
+    return base
+
+
+def to_grid(img: Image.Image, width: int, resample: int):
+    """Downscale to a width-by-height grid; returns (indices, palette, opaque)."""
+    w, h = img.size
+    height = max(1, round(h * width / w))
+    small = img.resize((width, height), resample)
+    rgb = small.convert("RGB")
+    alpha = small.getchannel("A")
+
+    quant = rgb.quantize(
+        colors=args_colors, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE
+    )
+    palette = quant.getpalette()
+    n_colors = len(palette) // 3
+    colors = [tuple(palette[i * 3 : i * 3 + 3]) for i in range(n_colors)]
+
+    indices = list(quant.tobytes())
+    opaq = [a >= args_alpha for a in alpha.tobytes()]
+    return width, height, indices, colors, opaq
+
+
+def smooth(indices, width, height, opaq, passes: int):
+    """Majority-vote filter: flips cells that disagree with most of their
+    neighbors. Removes single-pixel noise, which reads much better in GD and
+    visually consolidates regions."""
+    for _ in range(passes):
+        out = indices[:]
+        for y in range(height):
+            row = y * width
+            for x in range(width):
+                i = row + x
+                if not opaq[i]:
+                    continue
+                counts = {}
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        if dx == 0 and dy == 0:
+                            continue
+                        nx, ny = x + dx, y + dy
+                        if 0 <= nx < width and 0 <= ny < height:
+                            j = ny * width + nx
+                            if opaq[j]:
+                                c = indices[j]
+                                counts[c] = counts.get(c, 0) + 1
+                if counts:
+                    best, n = max(counts.items(), key=lambda kv: kv[1])
+                    if n >= 6 and best != indices[i]:
+                        out[i] = best
+        indices = out
+    return indices
+
+
+def build_inner_string(indices, colors, opaq, width, height, obj_id, channel_start):
+    used = set(indices)
+    channels = []
+    seen = {}
+    for i, c in enumerate(colors):
+        if i in used:  # only emit channels actually used
+            ch = channel_start + len(channels)
+            seen[i] = ch
+            channels.append(f"1_{c[0]}_2_{c[1]}_3_{c[2]}_6_{ch}_7_1_8_1")
+
+    color_str = "|".join(channels)
+    parts = [f"kA13,0,kA15,0,kA16,0,kA18,0,kS38,{color_str}"]
+
+    objects = []
+    used_channels = set()
+    for y_img in range(height):
+        row = height - 1 - y_img  # image top row -> highest blocks (GD Y is up)
+        gy = GROUND_Y + BLOCK // 2 + row * BLOCK
+        base = y_img * width
+        for x_img in range(width):
+            i = base + x_img
+            if not opaq[i]:
+                continue
+            ch = seen[indices[i]]
+            gx = X0 + x_img * BLOCK
+            objects.append(f"1,{obj_id},2,{gx},3,{gy},21,{ch}")
+            used_channels.add(ch)
+    parts.extend(objects)
+    return ";".join(parts), len(objects), len(used_channels), colors, seen
+
+
+def main():
+    global args_colors, args_alpha
+    p = argparse.ArgumentParser(
+        description="Convert an image into a Geometry Dash .gdlvl made of blocks."
+    )
+    p.add_argument("image", help="input image (png/jpg/webp/...)")
+    p.add_argument("-o", "--output", help="output .gdlvl path (default: <image>.gdlvl)")
+    p.add_argument("--width", type=int, default=140, help="grid width in blocks (default 140)")
+    p.add_argument(
+        "--colors", type=int, default=96, help="palette size / color channels (default 96, max 900)"
+    )
+    p.add_argument("--object-id", type=int, default=1, help="object to build with (default 1 = basic block)")
+    p.add_argument("--name", default="Image Level", help="level name")
+    p.add_argument("--author", default="img2gdlvl", help="creator name")
+    p.add_argument("--desc", default="", help="level description")
+    p.add_argument(
+        "--resample",
+        choices=["box", "nearest", "lanczos"],
+        default="box",
+        help="downscale filter: box = best for photos, nearest = best for pixel art (default box)",
+    )
+    p.add_argument("--alpha", type=int, default=128, help="alpha threshold for empty cells (default 128)")
+    p.add_argument(
+        "--bg",
+        default="auto",
+        help='background color to erase: "auto", "none", or RRGGBB (default auto)',
+    )
+    p.add_argument("--bg-tolerance", type=int, default=32, help="background match tolerance (default 32)")
+    p.add_argument("--smooth", type=int, default=0, help="mode-filter passes to remove noise (default 0)")
+    p.add_argument(
+        "--channel-start", type=int, default=FIRST_CUSTOM_CHANNEL, help="first custom color channel id"
+    )
+    p.add_argument(
+        "--raw", action="store_true", help="also write the raw inner level string next to the .gdlvl"
+    )
+    args = p.parse_args()
+
+    args_colors = min(args.colors, 900)
+    args_alpha = args.alpha
+
+    img = Image.open(args.image).convert("RGBA")
+
+    if args.bg != "none":
+        if args.bg == "auto":
+            bg = auto_background(img)
+        else:
+            bg = tuple(int(args.bg[i : i + 2], 16) for i in (0, 2, 4))
+        if bg is not None:
+            img = remove_background(img, bg, args.bg_tolerance)
+
+    resample = {"box": Image.Resampling.BOX, "nearest": Image.Resampling.NEAREST,
+                "lanczos": Image.Resampling.LANCZOS}[args.resample]
+    width, height, indices, colors, opaq = to_grid(img, args.width, resample)
+
+    if args.smooth > 0:
+        indices = smooth(indices, width, height, opaq, args.smooth)
+
+    inner, n_objects, n_channels, colors, seen = build_inner_string(
+        indices, colors, opaq, width, height, args.object_id, args.channel_start
+    )
+
+    if n_objects > MAX_OBJECTS_WARN:
+        print(f"warning: {n_objects} objects - expect low FPS; lower --width", file=sys.stderr)
+
+    out = args.output or (args.image.rsplit(".", 1)[0] + ".gdlvl")
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(build_gdlvl(inner, args.name, args.desc, args.author))
+
+    if args.raw:
+        with open(out + ".txt", "w", encoding="utf-8") as f:
+            f.write(inner)
+
+    aspect_w = width * BLOCK
+    aspect_h = height * BLOCK
+    print(f"grid      : {width} x {height} blocks  ({aspect_w} x {aspect_h} GD units)")
+    print(f"objects   : {n_objects}")
+    print(f"channels  : {n_channels} (ids {args.channel_start}..{args.channel_start + len(colors) - 1})")
+    print(f"written   : {out}")
+    print("import    : GD 2.209+ -> editor -> pause menu -> import level, pick this file")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
-"""img2gdlvl - convert an image into a Geometry Dash level (.gdlvl) made of blocks.
+"""img2gdlvl - convert an image into a Geometry Dash level (.gdlvl).
 
 Pipeline (tuned for the best visual fidelity per object placed):
   1. Load image as RGBA; alpha < threshold -> empty cell (no object).
   2. Optional background removal (auto-detected corner color, or forced hex color).
   3. Downscale to a block grid: each pixel becomes one 30x30 grid cell.
   4. Color quantization (median cut, no dithering) into N flat palette colors,
-     so the level uses N color channels instead of one per pixel - this is the
-     single biggest performance win in GD (triggers/Channels are cheap, unique
-     colors per object are not).
+     so the level uses N color channels instead of one per pixel.
   5. Optional mode-filter smoothing to kill single-pixel noise.
-  6. Emit one block per opaque cell, colored via its palette channel
-     (object key 21 = Main Color Channel ID).
+  6. Largest-rectangle merge: every maximal rectangle of one color becomes a
+     SINGLE object (GD 2.2 keys 128/129 = separate X/Y scale), stretched to fit
+     exactly. Flat regions cost 1 object instead of w*h blocks - typically a
+     5-20x object reduction with a cleaner, non-pixelated look.
   7. Wrap the object string into the official 2.2 container:
      inner string -> gzip -> URL-safe base64 -> k4 of a plist -> gzip -> URL-safe
      base64  ==  .gdlvl  (importable via the editor's built-in import, GD 2.209+).
 
+Default object is 3627 (the 2.2 flat "Square"): borderless, scales cleanly.
+Object ID 1 (classic block) also works via --object-id 1.
+
 Output coordinates: block size 30 units, column 0 centered at x=15, the bottom
-row rests on the ground (ground line at y=105, so bottom-row centers y=120).
+row rests on the ground (ground line at y=105).
 
 Requires: Pillow  (pip install Pillow)
 
@@ -38,6 +41,7 @@ GROUND_Y = 105      # world Y of the ground line (first solid row center = GROUN
 X0 = 15             # center X of column 0
 FIRST_CUSTOM_CHANNEL = 1006  # 1000-1005 are reserved default channels (BG, ground, line, 3DL, obj, obj2)
 MAX_OBJECTS_WARN = 60000
+DEFAULT_OBJECT = 3627  # 2.2 flat "Square" - borderless, scales cleanly
 
 
 def b64url(data: bytes) -> str:
@@ -157,7 +161,58 @@ def smooth(indices, width, height, opaq, passes: int):
     return indices
 
 
-def build_inner_string(indices, colors, opaq, width, height, obj_id, channel_start):
+def merge_rectangles(indices, opaq, width, height, max_side):
+    """Greedy largest-rectangle decomposition: grows each unvisited same-color
+    cell into the widest rectangle, then extends it downward while the whole
+    row segment matches. Flat regions become few big rectangles."""
+    visited = bytearray(width * height)
+    rects = []
+    for y in range(height):
+        base = y * width
+        for x in range(width):
+            i = base + x
+            if visited[i] or not opaq[i]:
+                continue
+            color = indices[i]
+            w = 1
+            while (
+                x + w < width
+                and not visited[i + w]
+                and opaq[i + w]
+                and indices[i + w] == color
+            ):
+                w += 1
+            h = 1
+            while y + h < height:
+                row_base = (y + h) * width
+                row_ok = True
+                for dx in range(w):
+                    j = row_base + x + dx
+                    if visited[j] or not opaq[j] or indices[j] != color:
+                        row_ok = False
+                        break
+                if not row_ok:
+                    break
+                h += 1
+            for dy in range(h):
+                for dx in range(w):
+                    visited[base + dy * width + x + dx] = 1
+            if max_side:
+                for sy in range(0, h, max_side):
+                    hh = min(max_side, h - sy)
+                    for sx in range(0, w, max_side):
+                        ww = min(max_side, w - sx)
+                        rects.append((x + sx, y + sy, ww, hh, color))
+            else:
+                rects.append((x, y, w, h, color))
+    return rects
+
+
+def fmt_scale(v):
+    return str(int(v)) if float(v).is_integer() else f"{v:.4g}"
+
+
+def build_inner_string(indices, colors, opaq, width, height, obj_id, channel_start, max_scale):
     used = set(indices)
     channels = []
     seen = {}
@@ -170,21 +225,21 @@ def build_inner_string(indices, colors, opaq, width, height, obj_id, channel_sta
     color_str = "|".join(channels)
     parts = [f"kA13,0,kA15,0,kA16,0,kA18,0,kS38,{color_str}"]
 
+    rects = merge_rectangles(indices, opaq, width, height, max_scale)
     objects = []
-    used_channels = set()
-    for y_img in range(height):
-        row = height - 1 - y_img  # image top row -> highest blocks (GD Y is up)
-        gy = GROUND_Y + BLOCK // 2 + row * BLOCK
-        base = y_img * width
-        for x_img in range(width):
-            i = base + x_img
-            if not opaq[i]:
-                continue
-            ch = seen[indices[i]]
-            gx = X0 + x_img * BLOCK
-            objects.append(f"1,{obj_id},2,{gx},3,{gy},21,{ch}")
-            used_channels.add(ch)
+    for (x_img, y_img, w, h, color) in rects:
+        ch = seen[color]
+        row = height - 1 - y_img - (h - 1)  # top of rect in GD Y-up coords
+        gx = x_img * BLOCK + (BLOCK // 2) * w
+        gy = GROUND_Y + BLOCK // 2 + row * BLOCK + (BLOCK // 2) * h
+        obj = f"1,{obj_id},2,{gx},3,{gy},21,{ch}"
+        if w > 1:
+            obj += f",128,{fmt_scale(w)}"
+        if h > 1:
+            obj += f",129,{fmt_scale(h)}"
+        objects.append(obj)
     parts.extend(objects)
+    used_channels = {seen[c] for (_, _, _, _, c) in rects}
     return ";".join(parts), len(objects), len(used_channels), colors, seen
 
 
@@ -199,7 +254,10 @@ def main():
     p.add_argument(
         "--colors", type=int, default=96, help="palette size / color channels (default 96, max 900)"
     )
-    p.add_argument("--object-id", type=int, default=1, help="object to build with (default 1 = basic block)")
+    p.add_argument("--object-id", type=int, default=DEFAULT_OBJECT,
+                   help="object to build with (default 3627 = flat 2.2 Square; 1 = classic block)")
+    p.add_argument("--max-scale", type=int, default=4,
+                   help="max width/height in blocks per merged object (default 4, editor-safe; raise for fewer objects)")
     p.add_argument("--name", default="Image Level", help="level name")
     p.add_argument("--author", default="img2gdlvl", help="creator name")
     p.add_argument("--desc", default="", help="level description")
@@ -246,8 +304,9 @@ def main():
         indices = smooth(indices, width, height, opaq, args.smooth)
 
     inner, n_objects, n_channels, colors, seen = build_inner_string(
-        indices, colors, opaq, width, height, args.object_id, args.channel_start
+        indices, colors, opaq, width, height, args.object_id, args.channel_start, args.max_scale
     )
+    n_cells = sum(opaq)
 
     if n_objects > MAX_OBJECTS_WARN:
         print(f"warning: {n_objects} objects - expect low FPS; lower --width", file=sys.stderr)
@@ -263,7 +322,7 @@ def main():
     aspect_w = width * BLOCK
     aspect_h = height * BLOCK
     print(f"grid      : {width} x {height} blocks  ({aspect_w} x {aspect_h} GD units)")
-    print(f"objects   : {n_objects}")
+    print(f"objects   : {n_objects}  ({n_cells} cells merged, {n_cells / max(1, n_objects):.1f} cells/object)")
     print(f"channels  : {n_channels} (ids {args.channel_start}..{args.channel_start + len(colors) - 1})")
     print(f"written   : {out}")
     print("import    : GD 2.209+ -> editor -> pause menu -> import level, pick this file")

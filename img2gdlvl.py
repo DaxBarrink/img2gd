@@ -185,9 +185,44 @@ def to_grid(img: Image.Image, width: int, resample: int):
     n_colors = len(palette) // 3
     colors = [tuple(palette[i * 3 : i * 3 + 3]) for i in range(n_colors)]
 
-    indices = list(quant.tobytes())
+    if args_dither:
+        indices = _floyd_steinberg(rgb, colors)
+    else:
+        indices = list(quant.tobytes())
     opaq = [a >= args_alpha for a in alpha.tobytes()]
     return width, height, indices, colors, opaq, rgb
+
+
+def _floyd_steinberg(rgb_img, colors):
+    """Floyd-Steinberg error diffusion against the median-cut palette.
+    Pillow's quantize() silently ignores dithering with MEDIANCUT, so this
+    maps every pixel to its nearest palette color by hand while diffusing
+    the quantization error to the neighbors. Smooth gradients lose their
+    banding - at the cost of rectangle-merge efficiency, so expect many
+    more objects."""
+    import numpy as np
+
+    pal = np.array(colors, dtype=np.float32)
+    work = np.asarray(rgb_img, dtype=np.float32).copy()
+    h, w = work.shape[:2]
+    indices = [0] * (w * h)
+    for y in range(h):
+        base = y * w
+        for x in range(w):
+            old = work[y, x]
+            d2 = ((pal - old) ** 2).sum(axis=1)
+            i = int(np.argmin(d2))
+            indices[base + x] = i
+            err = old - pal[i]
+            if x + 1 < w:
+                work[y, x + 1] += err * (7.0 / 16.0)
+            if y + 1 < h:
+                if x > 0:
+                    work[y + 1, x - 1] += err * (3.0 / 16.0)
+                work[y + 1, x] += err * (5.0 / 16.0)
+                if x + 1 < w:
+                    work[y + 1, x + 1] += err * (1.0 / 16.0)
+    return indices
 
 
 def smooth(indices, width, height, opaq, passes: int):
@@ -709,7 +744,7 @@ def build_inner_string(indices, colors, opaq, width, height, obj_id, channel_sta
 
 
 def main():
-    global args_colors, args_alpha
+    global args_colors, args_alpha, args_dither
     p = argparse.ArgumentParser(
         description="Convert an image into a Geometry Dash .gdlvl made of blocks."
     )
@@ -754,12 +789,17 @@ def main():
         "--channel-start", type=int, default=FIRST_CUSTOM_CHANNEL, help="first custom color channel id"
     )
     p.add_argument(
+        "--dither", action="store_true",
+        help="Floyd-Steinberg dithering: smooth gradients instead of color bands, at the cost of many more objects"
+    )
+    p.add_argument(
         "--raw", action="store_true", help="also write the raw inner level string next to the .gdlvl"
     )
     args = p.parse_args()
 
     args_colors = min(args.colors, 900)
     args_alpha = args.alpha
+    args_dither = args.dither
 
     img = Image.open(args.image).convert("RGBA")
 

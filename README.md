@@ -34,6 +34,19 @@ python img2gdlvl.py art.png --assets "/path/to/Geometry Dash/Resources" -o art.g
 - `--assets-ids "1-500,3621-3629"` restricts fitting to specific object IDs.
 - Requires `numpy`.
 
+## Realistic mode (photo-like results)
+
+Maximum fidelity to the source image:
+
+```bash
+python img2gdlvl.py photo.png --width 300 --colors 256 --dither -o photo.gdlvl
+```
+
+- `--width 300` - resolution is the #1 realism lever; 300 blocks wide renders a car photo recognizably (the example GT3 RS needs ~10-11k objects at this size; expect FPS drop in-game on lower-end devices)
+- `--colors 256` - more color channels = smoother shading, less posterization
+- `--dither` - Floyd-Steinberg error diffusion against the palette; removes the hard color bands on gradients (car paint, sky). Costs ~10% more objects at high resolutions
+- Skip `--assets` for realism: real GD sprites replace photo detail with game textures, which is a *style* choice, not fidelity
+
 ## Options
 
 | Flag | Default | Description |
@@ -50,4 +63,5 @@ python img2gdlvl.py art.png --assets "/path/to/Geometry Dash/Resources" -o art.g
 | `--resample` | box | `box` for photos, `nearest` for pixel art |
 | `--bg` | auto | background to erase: `auto`, `none`, or `RRGGBB` |
 | `--smooth` | 0 | noise-removal passes (try 1-3 on photos; flattens regions so they merge better) |
+| `--dither` | off | Floyd-Steinberg dithering: smooth gradients instead of color bands, many more objects |
 | `--raw` | off | also write the plain object string as `.txt` |

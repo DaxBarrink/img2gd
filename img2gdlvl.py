@@ -92,6 +92,11 @@ MIN_SHAPE_AREA = 12
 MIN_ATLAS_AREA = 40  # smaller regions stay on the rect/analytic path         # don't shape-fit tiny regions
 MIN_RECT_SAVINGS = 3        # shape must replace at least this many rects
 DEFAULT_TOLERANCE = 0.15    # max fraction of cells a shape may miss / overrun
+DEFAULT_OUTLINE_THRESHOLD = 75  # RGB distance that counts as a real boundary
+FILL_OVERLAP = 1.03         # flat fills grow 3% so hairline seams between
+                            # object textures disappear (invisible on flat color)
+MAX_HEIGHT_BLOCKS = 86      # GD clips art ~88.5 grid spaces above the ground;
+                            # stay safely below
 
 
 def _rot(u, v, deg):
@@ -646,9 +651,39 @@ def atlas_fit_regions(regions, indices, colors, opaq, width, height, atlas,
     return claimed, placements
 
 
+def find_outline(indices, colors, opaq, width, height, threshold=60):
+    """Cells an artist would trace: opaque cells that touch transparency or a
+    significantly different color (4-neighborhood; image edges count as
+    boundary). The threshold keeps smooth gradients from being traced as a
+    stack of bands - only real region boundaries get an outline."""
+    t2 = threshold * threshold
+    out = set()
+    for y in range(height):
+        base = y * width
+        for x in range(width):
+            i = base + x
+            if not opaq[i]:
+                continue
+            if x == 0 or x == width - 1 or y == 0 or y == height - 1:
+                out.add(i)
+                continue
+            cr, cg, cb = colors[indices[i]]
+            for n in (i - 1, i + 1, i - width, i + width):
+                if not opaq[n]:
+                    out.add(i)
+                    break
+                d = colors[indices[n]]
+                dr, dg, db = cr - d[0], cg - d[1], cb - d[2]
+                if dr * dr + dg * dg + db * db > t2:
+                    out.add(i)
+                    break
+    return out
+
+
 def build_inner_string(indices, colors, opaq, width, height, obj_id, channel_start,
                        max_scale, use_shapes, tolerance, atlas=None,
-                       atlas_limit=300):
+                       atlas_limit=300, outline_mode=False, outline_rgb=None,
+                       outline_threshold=DEFAULT_OUTLINE_THRESHOLD):
     used = set(indices)
     channels = []
     seen = {}
@@ -690,10 +725,6 @@ def build_inner_string(indices, colors, opaq, width, height, obj_id, channel_sta
                 shape_objects.append(obj)
                 claimed |= comp["cells"]
                 n_shapes += 1
-            for rgb, ch in extra_channels.items():
-                channels.append(
-                    f"1_{rgb[0]}_2_{rgb[1]}_3_{rgb[2]}_6_{ch}_7_1_8_1"
-                )
 
         for idx, comp in enumerate(comps):
             if comp["cells"] & claimed:
@@ -723,6 +754,14 @@ def build_inner_string(indices, colors, opaq, width, height, obj_id, channel_sta
     work_opaq = opaq[:]
     for i in claimed:
         work_opaq[i] = False
+    outline_cells = set()
+    outline_objects = []
+    if outline_mode:
+        oc = find_outline(indices, colors, opaq, width, height, outline_threshold)
+        oc -= claimed  # shapes/atlas sprites already cover their whole region
+        for i in oc:
+            work_opaq[i] = False
+        outline_cells = oc
     rects = merge_rectangles(indices, work_opaq, width, height, max_scale)
 
     color_str = "|".join(channels)
@@ -734,11 +773,44 @@ def build_inner_string(indices, colors, opaq, width, height, obj_id, channel_sta
         gx = x_img * BLOCK + (BLOCK // 2) * w
         gy = GROUND_Y + BLOCK // 2 + row * BLOCK + (BLOCK // 2) * h
         obj = f"1,{obj_id},2,{gx},3,{gy},21,{ch}"
-        if w > 1:
-            obj += f",128,{fmt_scale(w)}"
-        if h > 1:
-            obj += f",129,{fmt_scale(h)}"
+        obj += f",128,{fmt_scale(w * FILL_OVERLAP)}"
+        obj += f",129,{fmt_scale(h * FILL_OVERLAP)}"
         objects.append(obj)
+    if outline_mode:
+        def _ocolor(i):
+            if outline_rgb is not None:
+                return outline_rgb
+            c = colors[indices[i]]
+            return tuple(int(v * 0.35) for v in c)
+
+        o_pal = {}
+        o_indices = [0] * (width * height)
+        o_opaq = [False] * (width * height)
+        for i in outline_cells:
+            rgb = _ocolor(i)
+            if rgb not in o_pal:
+                o_pal[rgb] = len(o_pal)
+            o_indices[i] = o_pal[rgb]
+            o_opaq[i] = True
+        o_inv = {v: k for k, v in o_pal.items()}
+        for (x, y, w_r, h_r, ci) in merge_rectangles(
+                o_indices, o_opaq, width, height, max_scale):
+            rgb = o_inv[ci]
+            if rgb not in extra_channels:
+                extra_channels[rgb] = channel_start + len(channels) + len(extra_channels)
+            row = height - 1 - y - (h_r - 1)
+            gx = x * BLOCK + (BLOCK // 2) * w_r
+            gy = GROUND_Y + BLOCK // 2 + row * BLOCK + (BLOCK // 2) * h_r
+            outline_objects.append(
+                f"1,{obj_id},2,{gx},3,{gy},21,{extra_channels[rgb]},"
+                f"128,{fmt_scale(w_r * FILL_OVERLAP)},129,{fmt_scale(h_r * FILL_OVERLAP)}"
+            )
+        # outline objects are appended after the fills so they render on top
+        objects.extend(outline_objects)
+    for rgb, ch in extra_channels.items():
+        channels.append(
+            f"1_{rgb[0]}_2_{rgb[1]}_3_{rgb[2]}_6_{ch}_7_1_8_1"
+        )
     parts.extend(objects)
     return ";".join(parts), len(objects), len(channels), colors, seen, n_shapes
 
@@ -793,6 +865,22 @@ def main():
         help="Floyd-Steinberg dithering: smooth gradients instead of color bands, at the cost of many more objects"
     )
     p.add_argument(
+        "--no-outline", action="store_true",
+        help="disable outline tracing: pure pixel-mosaic fill instead (best with --dither for realism)"
+    )
+    p.add_argument(
+        "--outline-color", default="auto",
+        help='outline color: "auto" = darkened region color, or RRGGBB (default auto)'
+    )
+    p.add_argument(
+        "--outline-threshold", type=int, default=DEFAULT_OUTLINE_THRESHOLD,
+        help="RGB distance between neighbors that triggers an outline; raise it to outline fewer, stronger boundaries (default 75)"
+    )
+    p.add_argument(
+        "--max-height", type=int, default=MAX_HEIGHT_BLOCKS,
+        help=f"max art height in blocks; taller art is shrunk to fit under the GD ceiling (default {MAX_HEIGHT_BLOCKS})"
+    )
+    p.add_argument(
         "--raw", action="store_true", help="also write the raw inner level string next to the .gdlvl"
     )
     args = p.parse_args()
@@ -814,6 +902,13 @@ def main():
     resample = {"box": Image.Resampling.BOX, "nearest": Image.Resampling.NEAREST,
                 "lanczos": Image.Resampling.LANCZOS}[args.resample]
     width, height, indices, colors, opaq, _small_rgb = to_grid(img, args.width, resample)
+    if height > args.max_height:
+        new_w = max(1, int(width * args.max_height / height))
+        print(
+            f"note: art is {height} blocks tall which pokes through the GD ceiling; "
+            f"shrinking to {new_w} x {args.max_height} blocks"
+        )
+        width, height, indices, colors, opaq, _small_rgb = to_grid(img, new_w, resample)
 
     if args.smooth > 0:
         indices = smooth(indices, width, height, opaq, args.smooth)
@@ -826,10 +921,18 @@ def main():
         if not atlas:
             print("warning: no object sprites found in atlas folder; continuing without", file=sys.stderr)
 
+    if args.outline_color.lower() == "auto":
+        outline_rgb = None
+    else:
+        oc = args.outline_color.lstrip("#")
+        outline_rgb = tuple(int(oc[i : i + 2], 16) for i in (0, 2, 4))
+
     inner, n_objects, n_channels, colors, seen, n_shapes = build_inner_string(
         indices, colors, opaq, width, height, args.object_id, args.channel_start,
         args.max_scale, not args.no_shapes, args.shape_tolerance,
-        atlas=atlas, atlas_limit=args.assets_limit
+        atlas=atlas, atlas_limit=args.assets_limit,
+        outline_mode=not args.no_outline, outline_rgb=outline_rgb,
+        outline_threshold=args.outline_threshold
     )
     n_cells = sum(opaq)
 

@@ -43,6 +43,70 @@ FIRST_CUSTOM_CHANNEL = 1006  # 1000-1005 are reserved default channels (BG, grou
 MAX_OBJECTS_WARN = 60000
 DEFAULT_OBJECT = 3627  # 2.2 flat "Square" - borderless, scales cleanly
 
+# ------------------------------------------------------------------
+# Object catalog used by the shape-fitting optimizer: the 2.2
+# pixel-art tab shapes - flat, borderless, scale cleanly to any size.
+# Masks are coverage tests on the unit square (u right, v down).
+# Each entry: object id, inside(u, v) test, useful rotations.
+# ------------------------------------------------------------------
+
+def _square(u, v):
+    return True
+
+def _circle(u, v):
+    return (u - 0.5) ** 2 + (v - 0.5) ** 2 <= 0.25
+
+def _ring(u, v):
+    r2 = (u - 0.5) ** 2 + (v - 0.5) ** 2
+    return 0.09 <= r2 <= 0.25
+
+def _diamond(u, v):
+    return abs(u - 0.5) + abs(v - 0.5) <= 0.5
+
+def _triangle(u, v):
+    return v >= 2 * abs(u - 0.5)
+
+def _hexagon(u, v):
+    if 0.25 <= v <= 0.75:
+        return True
+    if v < 0.25:
+        return abs(u - 0.5) <= 2 * v
+    return abs(u - 0.5) <= 2 * (1 - v)
+
+def _heart(u, v):
+    x, y = u - 0.5, v
+    if (x + 0.25) ** 2 + (y - 0.3) ** 2 <= 0.26 ** 2:
+        return True
+    if (x - 0.25) ** 2 + (y - 0.3) ** 2 <= 0.26 ** 2:
+        return True
+    if 0.3 <= y <= 0.95 and abs(x) <= 0.49 * (0.95 - y) / 0.57:
+        return True
+    return False
+
+SHAPES = {
+    "square":        (3627, _square,   (0,)),
+    "circle":        (3621, _circle,   (0,)),
+    "hollow circle": (3622, _ring,     (0,)),
+    "triangle":      (3628, _triangle, (0, 90, 180, 270)),
+    "diamond":       (3624, _diamond,  (0,)),
+    "hexagon":       (3629, _hexagon,  (0, 90)),
+    "heart":         (3623, _heart,    (0, 90, 180, 270)),
+}
+
+MIN_SHAPE_AREA = 12         # don't shape-fit tiny regions
+MIN_RECT_SAVINGS = 3        # shape must replace at least this many rects
+DEFAULT_TOLERANCE = 0.15    # max fraction of cells a shape may miss / overrun
+
+
+def _rot(u, v, deg):
+    if deg == 0:
+        return u, v
+    if deg == 90:
+        return 1 - v, u
+    if deg == 180:
+        return 1 - u, 1 - v
+    return v, 1 - u
+
 
 def b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).decode("ascii")
@@ -212,7 +276,87 @@ def fmt_scale(v):
     return str(int(v)) if float(v).is_integer() else f"{v:.4g}"
 
 
-def build_inner_string(indices, colors, opaq, width, height, obj_id, channel_start, max_scale):
+def find_components(indices, opaq, width, height):
+    """4-connected components of same-color opaque cells."""
+    labels = [-1] * (width * height)
+    comps = []
+    for start in range(width * height):
+        if labels[start] != -1 or not opaq[start]:
+            continue
+        color = indices[start]
+        labels[start] = len(comps)
+        stack = [start]
+        cells = []
+        minx = miny = 10 ** 9
+        maxx = maxy = -1
+        while stack:
+            i = stack.pop()
+            cells.append(i)
+            x, y = i % width, i // width
+            minx = min(minx, x); maxx = max(maxx, x)
+            miny = min(miny, y); maxy = max(maxy, y)
+            for n in (i - 1, i + 1, i - width, i + width):
+                if 0 <= n < width * height and labels[n] == -1 and opaq[n] and indices[n] == color:
+                    labels[n] = len(comps)
+                    stack.append(n)
+        cellset = set(cells)
+        bw, bh = maxx - minx + 1, maxy - miny + 1
+        comps.append({
+            "color": color, "cells": cellset, "area": len(cells),
+            "bx": minx, "by": miny, "bw": bw, "bh": bh,
+            "fills_bbox": len(cellset) == bw * bh,
+        })
+    return comps
+
+
+def count_runs(width, comp):
+    """Number of horizontal runs among the component's cells per row - a
+    cheap proxy for how many rectangles the greedy merge will need."""
+    runs = 0
+    for y in range(comp["by"], comp["by"] + comp["bh"]):
+        prev = False
+        for x in range(comp["bx"], comp["bx"] + comp["bw"]):
+            cur = (y * width + x) in comp["cells"]
+            if cur and not prev:
+                runs += 1
+            prev = cur
+    return runs
+
+
+def best_shape_for(comp, width, tolerance):
+    """Score every catalog shape (with rotations, stretched to the region's
+    bounding box) against the region; return the best acceptable one as
+    (name, rot, object_id) or None."""
+    bx, by, bw, bh = comp["bx"], comp["by"], comp["bw"], comp["bh"]
+    comp_local = {(i % width - bx, i // width - by) for i in comp["cells"]}
+    area = comp["area"]
+    best = None
+    for name, (obj_id, inside, rotations) in SHAPES.items():
+        for rot in rotations:
+            shape_cells = set()
+            for iy in range(bh):
+                v = (iy + 0.5) / bh
+                for ix in range(bw):
+                    u = (ix + 0.5) / bw
+                    uu, vv = _rot(u, v, rot)
+                    if inside(uu, vv):
+                        shape_cells.add((ix, iy))
+            if not shape_cells:
+                continue
+            inter = len(shape_cells & comp_local)
+            uncovered = (area - inter) / area
+            misplaced = (len(shape_cells) - inter) / len(shape_cells)
+            if uncovered <= tolerance and misplaced <= tolerance:
+                score = uncovered + misplaced
+                if best is None or score < best[0]:
+                    best = (score, name, rot, obj_id)
+    if best is None:
+        return None
+    return best[1], best[2], best[3]
+
+
+def build_inner_string(indices, colors, opaq, width, height, obj_id, channel_start,
+                       max_scale, use_shapes, tolerance):
     used = set(indices)
     channels = []
     seen = {}
@@ -225,8 +369,38 @@ def build_inner_string(indices, colors, opaq, width, height, obj_id, channel_sta
     color_str = "|".join(channels)
     parts = [f"kA13,0,kA15,0,kA16,0,kA18,0,kS38,{color_str}"]
 
-    rects = merge_rectangles(indices, opaq, width, height, max_scale)
-    objects = []
+    n_shapes = 0
+    shape_objects = []
+    claimed = set()
+    if use_shapes:
+        for comp in find_components(indices, opaq, width, height):
+            if comp["area"] < MIN_SHAPE_AREA or comp["fills_bbox"]:
+                continue
+            if count_runs(width, comp) < MIN_RECT_SAVINGS:
+                continue
+            fit = best_shape_for(comp, width, tolerance)
+            if fit is None:
+                continue
+            name, rot, shape_id = fit
+            bx, by, bw, bh = comp["bx"], comp["by"], comp["bw"], comp["bh"]
+            gx = bx * BLOCK + (BLOCK // 2) * bw
+            gy = GROUND_Y + BLOCK * (height - by) - (BLOCK // 2) * bh
+            obj = f"1,{shape_id},2,{gx},3,{gy},21,{seen[comp['color']]},25,-1"
+            if rot:
+                obj += f",6,{rot}"
+            if bw > 1:
+                obj += f",128,{fmt_scale(bw)}"
+            if bh > 1:
+                obj += f",129,{fmt_scale(bh)}"
+            shape_objects.append(obj)
+            claimed |= comp["cells"]
+            n_shapes += 1
+
+    work_opaq = opaq[:]
+    for i in claimed:
+        work_opaq[i] = False
+    rects = merge_rectangles(indices, work_opaq, width, height, max_scale)
+    objects = list(shape_objects)
     for (x_img, y_img, w, h, color) in rects:
         ch = seen[color]
         row = height - 1 - y_img - (h - 1)  # top of rect in GD Y-up coords
@@ -239,8 +413,9 @@ def build_inner_string(indices, colors, opaq, width, height, obj_id, channel_sta
             obj += f",129,{fmt_scale(h)}"
         objects.append(obj)
     parts.extend(objects)
-    used_channels = {seen[c] for (_, _, _, _, c) in rects}
-    return ";".join(parts), len(objects), len(used_channels), colors, seen
+    used_channels = {seen[c] for (_, _, _, _, c) in rects} | \
+                    {seen[indices[i]] for i in claimed}
+    return ";".join(parts), len(objects), len(used_channels), colors, seen, n_shapes
 
 
 def main():
@@ -258,6 +433,10 @@ def main():
                    help="object to build with (default 3627 = flat 2.2 Square; 1 = classic block)")
     p.add_argument("--max-scale", type=int, default=4,
                    help="max width/height in blocks per merged object (default 4, editor-safe; raise for fewer objects)")
+    p.add_argument("--no-shapes", action="store_true",
+                   help="disable shape fitting (squares only)")
+    p.add_argument("--shape-tolerance", type=float, default=DEFAULT_TOLERANCE,
+                   help="max fraction of a region a fitted shape may miss/overrun (default 0.15; higher = more shapes, less exact)")
     p.add_argument("--name", default="Image Level", help="level name")
     p.add_argument("--author", default="img2gdlvl", help="creator name")
     p.add_argument("--desc", default="", help="level description")
@@ -303,8 +482,9 @@ def main():
     if args.smooth > 0:
         indices = smooth(indices, width, height, opaq, args.smooth)
 
-    inner, n_objects, n_channels, colors, seen = build_inner_string(
-        indices, colors, opaq, width, height, args.object_id, args.channel_start, args.max_scale
+    inner, n_objects, n_channels, colors, seen, n_shapes = build_inner_string(
+        indices, colors, opaq, width, height, args.object_id, args.channel_start,
+        args.max_scale, not args.no_shapes, args.shape_tolerance
     )
     n_cells = sum(opaq)
 
@@ -322,7 +502,7 @@ def main():
     aspect_w = width * BLOCK
     aspect_h = height * BLOCK
     print(f"grid      : {width} x {height} blocks  ({aspect_w} x {aspect_h} GD units)")
-    print(f"objects   : {n_objects}  ({n_cells} cells merged, {n_cells / max(1, n_objects):.1f} cells/object)")
+    print(f"objects   : {n_objects}  ({n_cells} cells merged, {n_cells / max(1, n_objects):.1f} cells/object; {n_shapes} shape-fitted)")
     print(f"channels  : {n_channels} (ids {args.channel_start}..{args.channel_start + len(colors) - 1})")
     print(f"written   : {out}")
     print("import    : GD 2.209+ -> editor -> pause menu -> import level, pick this file")

@@ -1,5 +1,5 @@
 #include <Geode/Geode.hpp>
-#include <Geode/modify/EditorUI.hpp>
+#include <Geode/modify/EditorPauseLayer.hpp>
 #include <Geode/ui/Notification.hpp>
 #include <Geode/ui/Popup.hpp>
 #include <Geode/ui/TextInput.hpp>
@@ -285,18 +285,25 @@ protected:
     int m_maxScale = 4;
 };
 
-class $modify(ImageToGDEditorUI, EditorUI) {
+class $modify(ImageToGDEditorPauseLayer, EditorPauseLayer) {
     bool init(LevelEditorLayer* layer) {
-        if (!EditorUI::init(layer)) return false;
+        if (!EditorPauseLayer::init(layer)) return false;
 
         auto winSize = CCDirector::get()->getWinSize();
-        auto menu = CCMenu::create();
-        menu->setPosition({ 0.f, 0.f });
-        auto spr = ButtonSprite::create("Import Image", "bigFont.fnt", "GJ_button_05.png", 0.55f);
-        auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(ImageToGDEditorUI::onImportImage));
-        btn->setPosition({ winSize.width - 45.f, 90.f });
-        menu->addChild(btn);
-        this->addChild(menu, 100);
+        auto spr = ButtonSprite::create("img2gd", "bigFont.fnt", "GJ_button_04.png", 0.45f);
+        auto btn = CCMenuItemSpriteExtra::create(
+            spr, this, menu_selector(ImageToGDEditorPauseLayer::onImportImage)
+        );
+        btn->setPosition({ winSize.width - 55.f, 45.f });
+
+        if (m_buttonMenu) {
+            m_buttonMenu->addChild(btn, 100);
+        } else {
+            auto menu = CCMenu::create();
+            menu->setPosition({ 0.f, 0.f });
+            menu->addChild(btn);
+            this->addChild(menu, 100);
+        }
         return true;
     }
 

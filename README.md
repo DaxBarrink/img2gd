@@ -25,12 +25,13 @@ coloring it with the editor's own blocks.
 1. **Install:** download `img2gd.geode` from the
    [latest release](https://github.com/DaxBarrink/img2gd/releases/latest) and
    drop it into your Geode mods folder (in-game: **Geode → Mods → Open Mods Folder**).
-2. Open any level in the **editor**.
-3. Click the **Import Image** button (bottom-right of the screen).
+2. Open any level in the **editor** and **pause** it (Esc).
+3. Click the small **img2gd** button in the **bottom-right corner** of the pause menu.
 4. Pick a quality preset (see table below), optionally type a custom width or
    palette size.
 5. Click **Pick Image**, choose your picture, then click **Import**.
-6. Watch the progress counter — the objects appear chunk by chunk. Done!
+6. Close the pause menu and watch the progress counter — the objects appear
+   chunk by chunk. Done!
 
 Works on Windows, on Linux through Steam Play/Proton (Geode targets the Windows
 build of GD, which is what Steam installs on Linux), and on Android/Mac.

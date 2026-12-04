@@ -8,8 +8,8 @@ GD objects.
 
 ## How to use
 
-1. Open any level in the **editor**.
-2. Press **Import Image** (bottom-right of the screen).
+1. Open any level in the **editor** and **pause** it (Esc).
+2. Press the small **img2gd** button in the **bottom-right corner** of the pause menu.
 3. Pick a quality preset (LOW / MEDIUM / HIGH / ULTRA), optionally type a
    custom width or palette size.
 4. Click **Pick Image**, choose your picture, then click **Import**.

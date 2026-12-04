@@ -1,100 +1,67 @@
 # img2gd
 
-Convert any image into a Geometry Dash level (`.gdlvl`) made out of blocks.
+Import any image into Geometry Dash as real editor objects - right inside the
+level editor. A [Geode](https://geode-sdk.org) mod for GD 2.2091.
 
-Two ways to use it:
+## Install
 
-- **In-game mod (recommended):** the `geode-mod/` folder is a [Geode](https://geode-sdk.org) mod - install it and press **Import Image** in the editor to place the art directly into any level. CI builds it on every push (Actions artifacts contain the combined `.geode`).
-- **Python tool:** `img2gdlvl.py` generates a `.gdlvl` file from the command line with the full feature set (real sprite fitting, dithering, shape fitting).
-
-## Quality presets (Python tool)
-
-`--quality {low,medium,high,ultra}` applies a tested parameter bundle in one
-flag - it overrides the stock defaults of `--width/--colors/--smooth/--outline-threshold`
-while any explicit flag still wins:
-
-| Preset | width | colors | smooth | outline threshold | typical objects (GT3 RS) |
-|---|---|---|---|---|---|
-| `low` | 100 | 16 | 2 | 90 | ~930 |
-| `medium` | 160 | 32 | 2 | 75 | ~2.3k |
-| `high` | 220 | 64 | 1 | 75 | ~4k |
-| `ultra` | 280 | 256 | 0 | 60 | ~7.7k (auto-shrunk under the ceiling) |
-
-```bash
-python img2gdlvl.py gt3rs.webp --quality ultra -o gt3rs.gdlvl
-```
+1. Download `img2gd.geode` from the [latest release](https://github.com/DaxBarrink/img2gd/releases/latest)
+   (each release also ships the full source code zip).
+2. Move it into your Geode mods folder: in-game **Geode -> Mods -> Open Mods Folder**.
+3. Works on Windows, and on Linux through Steam Play/Proton (Geode targets the
+   Windows build of GD, which is what Steam installs on Linux), plus Android and Mac.
 
 ## Usage
 
-```bash
-pip install Pillow numpy
-python img2gdlvl.py art.png -o art.gdlvl --name "My Art"
-```
+1. Open any level in the editor.
+2. Press **Import Image** (bottom-right of the screen).
+3. Pick a preset, then **Pick Image** and **Import**.
 
-Import the generated file in GD 2.209+: **editor -> pause menu -> import level**.
+| Preset | Width | Palette | Result (GT3 RS photo) |
+|---|---|---|---|
+| LOW | 100 | 16 | ~930 objects, chunky art style |
+| MEDIUM | 160 | 32 | ~2.3k objects |
+| HIGH | 220 | 64 | ~4k objects |
+| ULTRA | 280 | 256 | ~7.7k objects, max detail |
+
+Width and palette can be typed in manually before importing.
 
 ## How it works
 
-1. Rasterizes the image onto the GD block grid (1 pixel = one 30x30-unit cell; `--width` sets resolution in blocks). Art taller than `--max-height` (86 blocks) is automatically shrunk so it stays below the GD ceiling.
-2. Quantizes colors into a flat palette (median cut) - each palette color becomes one color channel in the level header, so thousands of blocks share ~N channels instead of unique per-object colors.
-3. Optionally removes the background (`--bg auto`) and despeckles noise (`--smooth`).
-4. **Outline tracing (default):** like an artist, the converter first traces the outlines - every cell bordering transparency or a significantly different color (`--outline-threshold` controls how different a neighbor must be, so smooth gradients are NOT traced as bands) - then fills the interiors. Outline strokes are merged into rectangles and drawn on top of the fills; outline color defaults to a darkened shade of each region (`--outline-color RRGGBB` for a fixed color, e.g. black).
-5. **Texture fitting (real game objects, needs `--assets`):** point `--assets` at your GD `Resources` folder and the converter reads every object sprite sheet (`*.plist` + `*.png`), then scores the game's REAL object sprites against each image region at grid resolution. Each sprite is fitted with a per-channel tint gain - exactly what a GD color channel does in-game - and wins only when it explains the region's pixels better than a flat fill (errors are compared on the region interior, so edge blending doesn't skew the result). The fitted tint is emitted as a dedicated color channel. This can collapse an entire textured area into ONE object: in tests, 1525 objects -> 82.
-6. **Shape fitting:** remaining regions are matched against an analytic catalog (Square 3627, Circle 3621, Hollow Circle 3622, Triangle 3628, Diamond 3624, Hexagon 3629 - all flat 2.2 pixel-tab objects, with rotations and per-axis stretch). A shape wins when it covers the region within `--shape-tolerance` AND saves at least 3 rectangles. Shapes that turn ugly when stretched (triangles, diamonds, hexagons) are skipped for elongated regions, so nothing gets emitted as a distorted or rotated blob.
-7. **Rectangle merge:** every maximal rectangle of one color becomes a SINGLE object using GD 2.2's separate X/Y scale (object string keys 128/129). Flat fills are grown 3% (`FILL_OVERLAP`) so the hairline seams between object textures disappear.
-8. Encodes the official 2.2 container: object string -> gzip -> URL-safe base64 -> `k4` of a plist -> gzip -> URL-safe base64 = `.gdlvl`.
+The mod rebuilds the image above the ground line the way an artist would:
 
-## Tips per style
+1. **Background removal** - when all four corners agree, that color is the page
+   behind the artwork and is cleared, so transparent areas become nothing.
+2. **Downscale** - the image is averaged onto the GD block grid (one cell =
+   30x30 units). Width is what you chose; height follows the aspect ratio and is
+   clamped to 86 blocks so nothing pokes through the GD ceiling.
+3. **Quantization** - a median-cut palette (2-256 colors) keeps shading smooth
+   without one color channel per object.
+4. **Smoothing** - majority-vote despeckle removes single-cell noise so regions
+   merge cleanly.
+5. **Outline tracing** - cells bordering transparency or a significantly
+   different color get a darkened edge color; interiors stay flat fill. The
+   threshold keeps smooth gradients from being traced as bands.
+6. **Rectangle merge** - every maximal rectangle of one color becomes a single
+   flat 2.2 `Square` (ID 3627) stretched via separate X/Y scale, grown 3% so
+   hairline seams between objects disappear.
+7. **Placement** - objects are placed 500 per frame with a live progress
+   counter; colors are applied as per-object absolute HSV overrides (keys 41/42)
+   so every object gets an exact color with no color channels at all. Every
+   chunk is undoable with Ctrl+Z.
 
-- **GD art style (default):** outline + flat fills. Use a low palette and a couple of smoothing passes so regions are big and clean: `--width 200 --colors 24 --smooth 2`. Raise `--outline-threshold` (e.g. 100) to outline only strong boundaries.
-- **Pixel mosaic / photo realism:** `--no-outline --width 300 --colors 256 --dither` (see Realistic mode below).
+Supported image formats: PNG, JPG, JPEG, WEBP, TIFF (via the game's own codecs).
 
-## Using real GD objects (`--assets`)
+## Building from source
 
-Find your Geometry Dash `Resources` folder (Steam: `steamapps/common/Geometry Dash/Resources`) and pass it:
-
-```bash
-python img2gdlvl.py art.png --assets "/path/to/Geometry Dash/Resources" -o art.gdlvl
-```
-
-- Every `*.plist` sprite sheet in the folder is parsed (cocos2d v2 format, rotated frames handled); frames named `<objectid>_..._001.png` are preferred.
-- Only sprites whose aspect / opacity roughly match a region are evaluated (`--assets-limit` caps how many per region).
-- `--assets-ids "1-500,3621-3629"` restricts fitting to specific object IDs.
-- Requires `numpy`.
-
-## Realistic mode (photo-like results)
-
-Maximum fidelity to the source image (disable the outline art style first):
+The Actions workflow builds the mod on every push and uploads the combined
+`.geode` as an artifact. To build locally:
 
 ```bash
-python img2gdlvl.py photo.png --no-outline --width 300 --colors 256 --dither -o photo.gdlvl
+export GEODE_SDK=/path/to/geode-sdk
+cd geode-mod
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
 ```
 
-- `--width 300` - resolution is the #1 realism lever; 300 blocks wide renders a car photo recognizably (the example GT3 RS needs ~10-11k objects at this size; expect FPS drop in-game on lower-end devices). Heights above 86 blocks are auto-shrunk to stay under the GD ceiling.
-- `--colors 256` - more color channels = smoother shading, less posterization
-- `--dither` - Floyd-Steinberg error diffusion against the palette; removes the hard color bands on gradients (car paint, sky). Costs ~10% more objects at high resolutions
-- Skip `--assets` for realism: real GD sprites replace photo detail with game textures, which is a *style* choice, not fidelity
-
-## Options
-
-| Flag | Default | Description |
-|---|---|---|
-| `--quality` | off | preset bundle: `low`, `medium`, `high` or `ultra` (see table above) |
-| `--width` | 140 | grid width in blocks (higher = more detail, more objects) |
-| `--colors` | 96 | palette size / color channels (max 900) |
-| `--object-id` | 3627 | object used for rectangular regions (3627 = flat 2.2 Square, 1 = classic block) |
-| `--assets` | off | path to the GD `Resources` folder; score the game's real sprites per region |
-| `--assets-limit` | 300 | max atlas sprites evaluated per region |
-| `--assets-ids` | all | restrict atlas objects, e.g. `"1-500,3621-3629"` |
-| `--no-shapes` | off | disable shape fitting, rectangles only |
-| `--no-outline` | off | disable outline tracing: pure pixel-mosaic fill (best with `--dither` for realism) |
-| `--outline-color` | auto | outline color: `auto` = darkened region color, or `RRGGBB` |
-| `--outline-threshold` | 75 | RGB distance between neighbors that triggers an outline; higher = fewer, stronger outlines |
-| `--max-height` | 86 | max art height in blocks; taller art is shrunk to fit under the GD ceiling |
-| `--shape-tolerance` | 0.15 | max fraction of a region a fitted shape may miss/overrun (higher = more shapes, less exact) |
-| `--max-scale` | 4 | max width/height in blocks per merged object; raise it (e.g. 10) for even fewer objects |
-| `--resample` | box | `box` for photos, `nearest` for pixel art |
-| `--bg` | auto | background to erase: `auto`, `none`, or `RRGGBB` |
-| `--smooth` | 0 | noise-removal passes (try 1-3 on photos; flattens regions so they merge better) |
-| `--dither` | off | Floyd-Steinberg dithering: smooth gradients instead of color bands, many more objects |
-| `--raw` | off | also write the plain object string as `.txt` |
+The compiled `.geode` ends up in `build/`.

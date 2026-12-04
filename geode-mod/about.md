@@ -8,11 +8,13 @@ GD objects.
 
 ## How to use
 
-1. Open any level in the **editor** and **pause** it (Esc).
-2. Press the small **img2gd** button in the **bottom-right corner** of the pause menu.
-3. Pick a quality preset (LOW / MEDIUM / HIGH / ULTRA), optionally type a
-   custom width or palette size.
-4. Click **Pick Image**, choose your picture, then click **Import**.
+1. Open any level in the **editor**. The small **img2gd** button appears in
+   three places (any one works): bottom-right of the **editor UI**, bottom-right
+   of the **pause menu** (Esc), and bottom-right of the **Level Settings** popup.
+2. Press it and pick a quality preset (LOW / MEDIUM / HIGH / ULTRA), optionally
+   type a custom width or palette size.
+3. Click **Pick Image**, choose your picture, then click **Import**. The pause
+   menu closes automatically and the camera jumps straight to the art.
 
 Everything placed is undoable (Ctrl+Z). Transparent backgrounds are detected
 and skipped automatically, tall art is shrunk to stay under the GD ceiling,

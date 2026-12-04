@@ -1,5 +1,7 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/EditorPauseLayer.hpp>
+#include <Geode/modify/EditorUI.hpp>
+#include <Geode/modify/LevelSettingsLayer.hpp>
 #include <Geode/ui/Notification.hpp>
 #include <Geode/ui/Popup.hpp>
 #include <Geode/ui/TextInput.hpp>
@@ -344,6 +346,7 @@ class $modify(ImageToGDEditorPauseLayer, EditorPauseLayer) {
         menu->setPosition({ 0.f, 0.f });
         menu->addChild(btn);
         this->addChild(menu, 100);
+        log::info("pause menu button added");
         return true;
     }
 
@@ -351,6 +354,59 @@ class $modify(ImageToGDEditorPauseLayer, EditorPauseLayer) {
         auto popup = ImportPopup::create();
         if (!popup) return;
         popup->setPauseLayer(this);
+        popup->show();
+    }
+};
+
+class $modify(ImageToGDEditorUI, EditorUI) {
+    bool init(LevelEditorLayer* layer) {
+        if (!EditorUI::init(layer)) return false;
+
+        auto winSize = CCDirector::get()->getWinSize();
+        auto spr = ButtonSprite::create("img2gd", "bigFont.fnt", "GJ_button_04.png", 0.45f);
+        auto btn = CCMenuItemSpriteExtra::create(
+            spr, this, menu_selector(ImageToGDEditorUI::onImportImage)
+        );
+        btn->setPosition({ winSize.width - 55.f, 45.f });
+
+        auto menu = CCMenu::create();
+        menu->setPosition({ 0.f, 0.f });
+        menu->addChild(btn);
+        this->addChild(menu, 100);
+        log::info("editor UI button added");
+        return true;
+    }
+
+    void onImportImage(CCObject*) {
+        auto popup = ImportPopup::create();
+        if (!popup) return;
+        popup->show();
+    }
+};
+
+class $modify(ImageToGDLevelSettingsLayer, LevelSettingsLayer) {
+    bool init(LevelSettingsObject* settings, LevelEditorLayer* layer) {
+        if (!LevelSettingsLayer::init(settings, layer)) return false;
+        if (!layer) return true;
+
+        auto winSize = CCDirector::get()->getWinSize();
+        auto spr = ButtonSprite::create("img2gd", "bigFont.fnt", "GJ_button_04.png", 0.45f);
+        auto btn = CCMenuItemSpriteExtra::create(
+            spr, this, menu_selector(ImageToGDLevelSettingsLayer::onImportImage)
+        );
+        btn->setPosition({ winSize.width - 45.f, 45.f });
+
+        auto menu = CCMenu::create();
+        menu->setPosition({ 0.f, 0.f });
+        menu->addChild(btn);
+        this->addChild(menu, 100);
+        log::info("level settings button added");
+        return true;
+    }
+
+    void onImportImage(CCObject*) {
+        auto popup = ImportPopup::create();
+        if (!popup) return;
         popup->show();
     }
 };

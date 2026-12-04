@@ -11,10 +11,11 @@ GD objects.
 1. Open any level in the **editor**. The small **img2gd** button appears in
    three places (any one works): bottom-right of the **editor UI**, bottom-right
    of the **pause menu** (Esc), and bottom-right of the **Level Settings** popup.
-2. Press it and pick a quality preset (LOW / MEDIUM / HIGH / ULTRA), optionally
-   type a custom width or palette size.
-3. Click **Pick Image**, choose your picture, then click **Import**. The pause
-   menu closes automatically and the camera jumps straight to the art.
+2. Press it and pick a quality preset (LOW / MEDIUM / HIGH / ULTRA — the button
+   row at the bottom), optionally type a custom width or palette size.
+3. Choose the image with **Browse** or by pasting its path into the top field.
+4. Press the big green **Make out of objects** button. The pause menu closes
+   automatically and the camera jumps straight to the art.
 
 Everything placed is undoable (Ctrl+Z). Transparent backgrounds are detected
 and skipped automatically, tall art is shrunk to stay under the GD ceiling,

@@ -30,14 +30,18 @@ coloring it with the editor's own blocks.
    - bottom-right of the **editor UI**, visible as soon as the editor loads,
    - bottom-right of the **editor pause menu** (Esc),
    - bottom-right of the **Level Settings** popup (wrench/settings button in the editor).
-3. Pick a quality preset (see table below), optionally type a custom width or
-   palette size.
-4. Click **Pick Image**, choose your picture, then click **Import**.
-5. The pause menu closes automatically and the camera jumps to the art — watch
-   the progress counter while the objects appear chunk by chunk. Done!
+3. Pick a quality preset (LOW / MEDIUM / HIGH / ULTRA — the row of buttons at
+   the **bottom**), optionally type a custom width or palette size.
+4. Choose the image: either click **Browse** and pick a file, or **paste the
+   image path** into the top field. Pasting a path avoids the native file
+   dialog, which can break the game's resolution under Proton (if that
+   happens, the mod now auto-repairs the viewport within a second).
+5. Press the big green **Make out of objects** button. The pause menu closes
+   automatically and the camera jumps to the art — watch the progress counter
+   while the objects appear chunk by chunk. Done!
 
 If you don't see the button, check **Geode → Mods** shows **Image to GD
-v1.3.0** and is enabled.
+v1.4.0** and is enabled.
 
 Works on Windows, on Linux through Steam Play/Proton (Geode targets the Windows
 build of GD, which is what Steam installs on Linux), and on Android/Mac.

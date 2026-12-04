@@ -1,4 +1,5 @@
 #include <Geode/Geode.hpp>
+#include <filesystem>
 #include <Geode/modify/EditorPauseLayer.hpp>
 #include <Geode/modify/EditorUI.hpp>
 #include <Geode/modify/LevelSettingsLayer.hpp>
@@ -54,11 +55,45 @@ std::string fileNameOf(std::string const& path) {
 
 // Alt-tabbing around the native file dialog can leave the GL viewport in a
 // stale size (especially in fullscreen / Proton); re-applying the current
-// projection re-derives it from the real frame size.
+// projection re-derives it from the real frame size. The dialog can also
+// resize the window asynchronously, so keep repairing for a short while.
 void refreshProjection() {
     auto dir = CCDirector::get();
     dir->setProjection(dir->getProjection());
 }
+
+class ProjRepairer : public CCNode {
+public:
+    static void run(int ticks, float interval) {
+        auto scene = CCDirector::get()->getRunningScene();
+        if (!scene) {
+            refreshProjection();
+            return;
+        }
+        auto ret = new ProjRepairer();
+        if (!ret->init()) {
+            delete ret;
+            refreshProjection();
+            return;
+        }
+        ret->autorelease();
+        ret->m_ticks = ticks;
+        scene->addChild(ret, 999999);
+        refreshProjection();
+        ret->schedule(schedule_selector(ProjRepairer::tick), interval);
+    }
+
+    void tick(float) {
+        refreshProjection();
+        if (--m_ticks <= 0) {
+            this->unscheduleAllSelectors();
+            this->removeFromParentAndCleanup(true);
+        }
+    }
+
+private:
+    int m_ticks = 0;
+};
 
 // Places parsed object strings into the editor a chunk per frame so the game
 // stays responsive and shows live progress.
@@ -66,12 +101,17 @@ class PlacementHost : public CCNode {
 public:
     static PlacementHost* create(EditorUI* ui, std::vector<std::string> chunks, int total, CCPoint center) {
         auto ret = new PlacementHost();
+        if (!ret->init()) {
+            delete ret;
+            return nullptr;
+        }
+        ret->autorelease();
         ret->m_ui = ui;
         ret->m_chunks = std::move(chunks);
         ret->m_total = total;
         ret->m_center = center;
-        ret->autorelease();
         ret->scheduleUpdate();
+        log::info("Image to GD: placing {} objects in {} chunks", total, (int)ret->m_chunks.size());
         ui->addChild(ret, 9999);
 
         auto winSize = CCDirector::get()->getWinSize();
@@ -168,7 +208,7 @@ class ImportPopup : public geode::Popup {
 public:
     static ImportPopup* create() {
         auto ret = new ImportPopup();
-        if (ret->init(360.f, 240.f)) {
+        if (ret->init(360.f, 280.f)) {
             ret->buildContent();
             ret->autorelease();
             return ret;
@@ -187,50 +227,90 @@ protected:
         auto menu = CCMenu::create();
         m_mainLayer->addChild(menu);
 
+        m_status = CCLabelBMFont::create("No image selected", "bigFont.fnt");
+        m_status->setScale(0.5f);
+        m_status->setPosition({ 180.f, 246.f });
+        m_mainLayer->addChild(m_status);
+
+        m_pathInput = TextInput::create(320.f, "Image path (Z:\\home\\you\\pic.png)", "chatFont.fnt");
+        m_pathInput->setPosition({ 180.f, 214.f });
+        m_mainLayer->addChild(m_pathInput);
+
+        m_widthInput = TextInput::create(140.f, "Width (blocks)", "bigFont.fnt");
+        m_widthInput->setCommonFilter(CommonFilter::Uint);
+        m_widthInput->setPosition({ 100.f, 172.f });
+        m_mainLayer->addChild(m_widthInput);
+
+        m_colorsInput = TextInput::create(140.f, "Colors", "bigFont.fnt");
+        m_colorsInput->setCommonFilter(CommonFilter::Uint);
+        m_colorsInput->setPosition({ 260.f, 172.f });
+        m_mainLayer->addChild(m_colorsInput);
+
+        auto pickSpr = ButtonSprite::create("Browse", "bigFont.fnt", "GJ_button_04.png", 0.65f);
+        auto pickBtn = CCMenuItemSpriteExtra::create(pickSpr, this, menu_selector(ImportPopup::onPick));
+        pickBtn->setPosition({ 75.f, 126.f });
+        menu->addChild(pickBtn);
+
+        auto hint = CCLabelBMFont::create("or paste a path above", "bigFont.fnt");
+        hint->setScale(0.35f);
+        hint->setColor({ 180, 180, 180 });
+        hint->setPosition({ 255.f, 126.f });
+        m_mainLayer->addChild(hint);
+
         for (int i = 0; i < 4; ++i) {
             auto spr = ButtonSprite::create(kPresetNames[i], "bigFont.fnt", "GJ_button_05.png", 0.5f);
             auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(ImportPopup::onPreset));
             btn->setTag(i);
-            btn->setPosition({ 60.f + i * 80.f, 195.f });
+            btn->setPosition({ 60.f + i * 80.f, 78.f });
             menu->addChild(btn);
+            m_presetButtons[i] = btn;
         }
 
-        m_widthInput = TextInput::create(150.f, "Width (blocks)", "bigFont.fnt");
-        m_widthInput->setString("160");
-        m_widthInput->setCommonFilter(CommonFilter::Uint);
-        m_widthInput->setPosition({ 100.f, 140.f });
-        m_mainLayer->addChild(m_widthInput);
+        auto makeSpr = ButtonSprite::create("Make out of objects", "bigFont.fnt", "GJ_button_01.png", 0.7f);
+        auto makeBtn = CCMenuItemSpriteExtra::create(makeSpr, this, menu_selector(ImportPopup::onImport));
+        makeBtn->setPosition({ 180.f, 28.f });
+        menu->addChild(makeBtn);
 
-        m_colorsInput = TextInput::create(150.f, "Colors", "bigFont.fnt");
-        m_colorsInput->setString("32");
-        m_colorsInput->setCommonFilter(CommonFilter::Uint);
-        m_colorsInput->setPosition({ 260.f, 140.f });
-        m_mainLayer->addChild(m_colorsInput);
-
-        m_status = CCLabelBMFont::create("No image selected", "bigFont.fnt");
-        m_status->setScale(0.5f);
-        m_status->setPosition({ 180.f, 100.f });
-        m_mainLayer->addChild(m_status);
-
-        auto pickSpr = ButtonSprite::create("Pick Image", "bigFont.fnt", "GJ_button_04.png", 0.65f);
-        auto pickBtn = CCMenuItemSpriteExtra::create(pickSpr, this, menu_selector(ImportPopup::onPick));
-        pickBtn->setPosition({ 110.f, 60.f });
-        menu->addChild(pickBtn);
-
-        auto importSpr = ButtonSprite::create("Import", "bigFont.fnt", "GJ_button_01.png", 0.65f);
-        auto importBtn = CCMenuItemSpriteExtra::create(importSpr, this, menu_selector(ImportPopup::onImport));
-        importBtn->setPosition({ 250.f, 60.f });
-        menu->addChild(importBtn);
+        this->selectPreset(1);
     }
 
-    void onPreset(CCObject* sender) {
-        int i = static_cast<int>(sender->getTag());
+    void selectPreset(int i) {
         if (i < 0 || i > 3) return;
-        m_widthInput->setString(std::to_string(kPresetWidths[i]));
-        m_colorsInput->setString(std::to_string(kPresetColors[i]));
+        m_selectedPreset = i;
         m_smooth = kPresetSmooth[i];
         m_threshold = kPresetThreshold[i];
         m_maxScale = kPresetMaxScale[i];
+        if (m_widthInput) m_widthInput->setString(std::to_string(kPresetWidths[i]));
+        if (m_colorsInput) m_colorsInput->setString(std::to_string(kPresetColors[i]));
+        for (int j = 0; j < 4; ++j) {
+            if (m_presetButtons[j]) {
+                m_presetButtons[j]->setColor(
+                    j == i ? ccColor3B{ 255, 160, 0 } : ccColor3B{ 255, 255, 255 }
+                );
+            }
+        }
+    }
+
+    void onPreset(CCObject* sender) {
+        this->selectPreset(static_cast<int>(sender->getTag()));
+    }
+
+    std::string resolveImagePath() {
+        std::string raw = m_pathInput ? m_pathInput->getString() : "";
+        while (!raw.empty() && (raw.front() == ' ' || raw.front() == '"')) raw.erase(raw.begin());
+        while (!raw.empty() && (raw.back() == ' ' || raw.back() == '"')) raw.pop_back();
+        std::error_code ec;
+        if (!raw.empty() && std::filesystem::exists(raw, ec)) return raw;
+#ifdef GEODE_IS_WINDOWS
+        if (!raw.empty() && raw[0] == '/') {
+            std::string mapped = "Z:" + raw;
+            for (auto& c : mapped) {
+                if (c == '/') c = '\\';
+            }
+            if (std::filesystem::exists(mapped, ec)) return mapped;
+        }
+#endif
+        return "";
     }
 
     void onPick(CCObject*) {
@@ -243,11 +323,15 @@ protected:
                 }
             ),
             [this](geode::utils::file::PickResult result) {
-                refreshProjection();
+                ProjRepairer::run(15, 0.1f);
                 if (result.isErr()) return;
                 auto& picked = result.unwrap();
                 if (!picked) return;
                 m_imagePath = picked->string();
+                log::info("Image to GD: picked image {}", m_imagePath);
+                if (m_pathInput) {
+                    m_pathInput->setString(m_imagePath);
+                }
                 if (m_status) {
                     m_status->setString(fileNameOf(m_imagePath).c_str());
                 }
@@ -256,10 +340,17 @@ protected:
     }
 
     void onImport(CCObject*) {
-        if (m_imagePath.empty()) {
+        auto resolved = this->resolveImagePath();
+        if (resolved.empty()) {
+            resolved = m_imagePath;
+        }
+        if (resolved.empty()) {
             Notification::create("Pick an image first", NotificationIcon::Warning, 1.5f)->show();
             return;
         }
+        m_imagePath = resolved;
+        log::info("Image to GD: importing {}", resolved);
+
         auto ui = EditorUI::get();
         if (!ui || !ui->m_editorLayer) {
             Notification::create("Open the editor first", NotificationIcon::Warning, 1.5f)->show();
@@ -272,10 +363,12 @@ protected:
 
         std::vector<uint8_t> rgba;
         int w = 0, h = 0;
-        if (!decodeImageFile(m_imagePath, rgba, w, h)) {
+        if (!decodeImageFile(resolved, rgba, w, h)) {
+            log::warn("Image to GD: failed to decode {}", resolved);
             Notification::create("Failed to load image", NotificationIcon::Error, 1.5f)->show();
             return;
         }
+        log::info("Image to GD: decoded {}x{}", w, h);
 
         Settings s;
         s.width = std::clamp(parseUint(m_widthInput->getString(), 160), 20, 300);
@@ -289,6 +382,7 @@ protected:
             Notification::create("Image is empty", NotificationIcon::Warning, 1.5f)->show();
             return;
         }
+        log::info("Image to GD: converted to {}x{} grid, {} objects", result.gridWidth, result.gridHeight, (int)result.objects.size());
 
         int total = 0;
         auto chunks = buildChunks(result.objects, total);
@@ -297,6 +391,10 @@ protected:
             105.f + result.gridHeight * 30.f / 2.f
         };
         auto host = PlacementHost::create(ui, std::move(chunks), total, center);
+        if (!host) {
+            Notification::create("Failed to start placement", NotificationIcon::Error, 1.5f)->show();
+            return;
+        }
         host->setTag(kHostTag);
 
         log::info("Image to GD: {}x{} grid, {} objects", result.gridWidth, result.gridHeight, total);
@@ -323,9 +421,12 @@ protected:
 
     std::string m_imagePath;
     EditorPauseLayer* m_pause = nullptr;
+    TextInput* m_pathInput = nullptr;
     TextInput* m_widthInput = nullptr;
     TextInput* m_colorsInput = nullptr;
     CCLabelBMFont* m_status = nullptr;
+    CCMenuItemSpriteExtra* m_presetButtons[4] = {};
+    int m_selectedPreset = 1;
     int m_smooth = 2;
     int m_threshold = 75;
     int m_maxScale = 4;

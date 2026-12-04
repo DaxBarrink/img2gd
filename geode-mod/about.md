@@ -1,24 +1,34 @@
 # Image to GD
 
-Import any image into the Geometry Dash level editor as real editor objects.
+**Turn any image into Geometry Dash objects — inside the level editor.**
 
-## Usage
+Open any level in the editor, click **Import Image**, pick a picture (PNG /
+JPG / WEBP / TIFF), and the mod rebuilds it on the canvas out of real, editable
+GD objects.
 
-1. Open any level in the editor.
-2. Press the **Import Image** button on the right side of the screen.
-3. Pick a quality preset (LOW / MEDIUM / HIGH / ULTRA), adjust width and palette
-   size if you want, then **Pick Image** and **Import**.
+## How to use
 
-The image is rebuilt above the ground line using GD's flat `Square` objects:
-first a traced dark outline, then flat color fills underneath, with rect
-merging to keep the object count low. Object placement happens a chunk per
-frame with a live progress counter, and every step is undoable (Ctrl+Z).
+1. Open any level in the **editor**.
+2. Press **Import Image** (bottom-right of the screen).
+3. Pick a quality preset (LOW / MEDIUM / HIGH / ULTRA), optionally type a
+   custom width or palette size.
+4. Click **Pick Image**, choose your picture, then click **Import**.
 
-Formats: PNG, JPG, JPEG, WEBP, TIFF (via the game's own image codecs).
-Transparent backgrounds are detected and skipped automatically.
+Everything placed is undoable (Ctrl+Z). Transparent backgrounds are detected
+and skipped automatically, tall art is shrunk to stay under the GD ceiling,
+and same-color regions are merged into as few objects as possible.
+
+## How it works
+
+The image is averaged onto the GD block grid, quantized to a median-cut
+palette, then rebuilt like an artist would: a darkened outline is traced
+around real shape boundaries first, then the interiors are flat-filled with
+GD's flat 2.2 `Square` (ID 3627) — every maximal same-color rectangle becomes
+one stretched object, grown 3% to kill seams. Colors are exact per-object HSV
+overrides, so no color channels are used.
 
 Requires [Geode](https://geode-sdk.org) 6.1.0+ and Geometry Dash 2.2091
-(Windows / Android / Mac / iOS).
+(Windows, Mac, Android, or Linux via Proton).
 
 ## Build
 
@@ -30,6 +40,3 @@ export GEODE_SDK=/path/to/geode-sdk
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ```
-
-The compiled `.geode` file ends up in `build/`. Move it into your Geode mods
-folder (via Geode -> Mods -> Open Mods Folder).

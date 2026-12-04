@@ -296,14 +296,10 @@ class $modify(ImageToGDEditorPauseLayer, EditorPauseLayer) {
         );
         btn->setPosition({ winSize.width - 55.f, 45.f });
 
-        if (m_buttonMenu) {
-            m_buttonMenu->addChild(btn, 100);
-        } else {
-            auto menu = CCMenu::create();
-            menu->setPosition({ 0.f, 0.f });
-            menu->addChild(btn);
-            this->addChild(menu, 100);
-        }
+        auto menu = CCMenu::create();
+        menu->setPosition({ 0.f, 0.f });
+        menu->addChild(btn);
+        this->addChild(menu, 100);
         return true;
     }
 

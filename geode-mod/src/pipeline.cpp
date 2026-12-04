@@ -340,7 +340,7 @@ PipelineResult convertImage(std::vector<uint8_t> img, int iw, int ih, Settings c
     }
 
     // Box downscale (average every channel, including alpha).
-    std::vector<Cell> small(static_cast<size_t>(gw) * gh);
+    std::vector<Cell> cells(static_cast<size_t>(gw) * gh);
     std::vector<int> alpha(static_cast<size_t>(gw) * gh);
     for (int gy = 0; gy < gh; ++gy) {
         int y0 = static_cast<int>(static_cast<long long>(gy) * ih / gh);
@@ -360,16 +360,16 @@ PipelineResult convertImage(std::vector<uint8_t> img, int iw, int ih, Settings c
                 }
             }
             size_t o = static_cast<size_t>(gy) * gw + gx;
-            small[o] = { static_cast<int>(r / n), static_cast<int>(g / n), static_cast<int>(b / n) };
+            cells[o] = { static_cast<int>(r / n), static_cast<int>(g / n), static_cast<int>(b / n) };
             alpha[o] = static_cast<int>(a / n);
         }
     }
 
     // Median-cut quantization on all cells, then nearest-color mapping.
     std::vector<Rgb> palette;
-    medianCut(small, std::clamp(s.colors, 2, 256), palette);
+    medianCut(cells, std::clamp(s.colors, 2, 256), palette);
     std::vector<int> indices(static_cast<size_t>(gw) * gh);
-    for (size_t i = 0; i < small.size(); ++i) indices[i] = nearestPalette(palette, small[i]);
+    for (size_t i = 0; i < cells.size(); ++i) indices[i] = nearestPalette(palette, cells[i]);
 
     std::vector<uint8_t> opaq(static_cast<size_t>(gw) * gh);
     for (size_t i = 0; i < opaq.size(); ++i) opaq[i] = alpha[i] >= s.alphaThreshold ? 1 : 0;

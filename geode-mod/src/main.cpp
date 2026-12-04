@@ -118,7 +118,7 @@ private:
             ));
             m_label = nullptr;
         }
-        Notification::create(message, NotificationIcon::Success, 2.f)->post();
+        Notification::create(message, NotificationIcon::Success, 2.f)->show();
         this->unscheduleUpdate();
         this->removeFromParentAndCleanup(true);
     }
@@ -130,11 +130,12 @@ private:
     int m_placed = 0;
 };
 
-class ImportPopup : public geode::Popup<> {
+class ImportPopup : public geode::Popup {
 public:
     static ImportPopup* create() {
         auto ret = new ImportPopup();
         if (ret->init(360.f, 240.f)) {
+            ret->buildContent();
             ret->autorelease();
             return ret;
         }
@@ -143,7 +144,7 @@ public:
     }
 
 protected:
-    bool setup() override {
+    void buildContent() {
         this->setTitle("Image to GD");
 
         auto menu = CCMenu::create();
@@ -183,8 +184,6 @@ protected:
         auto importBtn = CCMenuItemSpriteExtra::create(importSpr, this, menu_selector(ImportPopup::onImport));
         importBtn->setPosition({ 250.f, 60.f });
         menu->addChild(importBtn);
-
-        return true;
     }
 
     void onPreset(CCObject* sender) {
@@ -220,23 +219,23 @@ protected:
 
     void onImport(CCObject*) {
         if (m_imagePath.empty()) {
-            Notification::create("Pick an image first", NotificationIcon::Warning, 1.5f)->post();
+            Notification::create("Pick an image first", NotificationIcon::Warning, 1.5f)->show();
             return;
         }
         auto ui = EditorUI::get();
         if (!ui || !ui->m_editorLayer) {
-            Notification::create("Open the editor first", NotificationIcon::Warning, 1.5f)->post();
+            Notification::create("Open the editor first", NotificationIcon::Warning, 1.5f)->show();
             return;
         }
         if (PlacementHost::runningIn(ui)) {
-            Notification::create("Already importing", NotificationIcon::Warning, 1.5f)->post();
+            Notification::create("Already importing", NotificationIcon::Warning, 1.5f)->show();
             return;
         }
 
         std::vector<uint8_t> rgba;
         int w = 0, h = 0;
         if (!decodeImageFile(m_imagePath, rgba, w, h)) {
-            Notification::create("Failed to load image", NotificationIcon::Error, 1.5f)->post();
+            Notification::create("Failed to load image", NotificationIcon::Error, 1.5f)->show();
             return;
         }
 
@@ -249,7 +248,7 @@ protected:
 
         auto result = convertImage(std::move(rgba), w, h, s);
         if (result.objects.empty()) {
-            Notification::create("Image is empty", NotificationIcon::Warning, 1.5f)->post();
+            Notification::create("Image is empty", NotificationIcon::Warning, 1.5f)->show();
             return;
         }
 

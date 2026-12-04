@@ -815,6 +815,14 @@ def build_inner_string(indices, colors, opaq, width, height, obj_id, channel_sta
     return ";".join(parts), len(objects), len(channels), colors, seen, n_shapes
 
 
+QUALITY_PRESETS = {
+    "low":    {"width": 100, "colors": 16,  "smooth": 2, "outline_threshold": 90},
+    "medium": {"width": 160, "colors": 32,  "smooth": 2, "outline_threshold": 75},
+    "high":   {"width": 220, "colors": 64,  "smooth": 1, "outline_threshold": 75},
+    "ultra":  {"width": 280, "colors": 256, "smooth": 0, "outline_threshold": 60},
+}
+
+
 def main():
     global args_colors, args_alpha, args_dither
     p = argparse.ArgumentParser(
@@ -822,6 +830,12 @@ def main():
     )
     p.add_argument("image", help="input image (png/jpg/webp/...)")
     p.add_argument("-o", "--output", help="output .gdlvl path (default: <image>.gdlvl)")
+    p.add_argument(
+        "--quality", choices=sorted(QUALITY_PRESETS), metavar="PRESET",
+        help="quality preset: low, medium, high or ultra; overrides the stock "
+             "defaults of --width/--colors/--smooth/--outline-threshold "
+             "(explicit flags still win)",
+    )
     p.add_argument("--width", type=int, default=140, help="grid width in blocks (default 140)")
     p.add_argument(
         "--colors", type=int, default=96, help="palette size / color channels (default 96, max 900)"
@@ -884,6 +898,22 @@ def main():
         "--raw", action="store_true", help="also write the raw inner level string next to the .gdlvl"
     )
     args = p.parse_args()
+
+    if args.quality:
+        preset = QUALITY_PRESETS[args.quality]
+        stock = {
+            "width": 140,
+            "colors": 96,
+            "smooth": 0,
+            "outline_threshold": DEFAULT_OUTLINE_THRESHOLD,
+        }
+        applied = []
+        for key, value in preset.items():
+            if getattr(args, key) == stock[key]:
+                setattr(args, key, value)
+                applied.append(f"{key}={value}")
+        if applied:
+            print(f"--quality {args.quality}: " + ", ".join(applied))
 
     args_colors = min(args.colors, 900)
     args_alpha = args.alpha

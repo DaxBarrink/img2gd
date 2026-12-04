@@ -1,0 +1,49 @@
+name: Build
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.config.name }}
+    runs-on: ${{ matrix.config.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - name: Windows
+            os: windows-latest
+          - name: Android64
+            os: ubuntu-latest
+            target: Android64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build mod
+        uses: geode-sdk/build-geode-mod@v1
+        with:
+          path: geode-mod
+          target: ${{ matrix.config.target }}
+          combine: true
+
+  combine:
+    name: Combine
+    needs: [build]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Combine builds
+        uses: geode-sdk/build-geode-mod/combine@v1
+        id: build
+        with:
+          combine: true
+
+      - name: Upload combined artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ImageToGD-geode
+          path: ${{ steps.build.outputs.build-output }}

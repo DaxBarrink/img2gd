@@ -2,6 +2,28 @@
 
 Convert any image into a Geometry Dash level (`.gdlvl`) made out of blocks.
 
+Two ways to use it:
+
+- **In-game mod (recommended):** the `geode-mod/` folder is a [Geode](https://geode-sdk.org) mod - install it and press **Import Image** in the editor to place the art directly into any level. CI builds it on every push (Actions artifacts contain the combined `.geode`).
+- **Python tool:** `img2gdlvl.py` generates a `.gdlvl` file from the command line with the full feature set (real sprite fitting, dithering, shape fitting).
+
+## Quality presets (Python tool)
+
+`--quality {low,medium,high,ultra}` applies a tested parameter bundle in one
+flag - it overrides the stock defaults of `--width/--colors/--smooth/--outline-threshold`
+while any explicit flag still wins:
+
+| Preset | width | colors | smooth | outline threshold | typical objects (GT3 RS) |
+|---|---|---|---|---|---|
+| `low` | 100 | 16 | 2 | 90 | ~930 |
+| `medium` | 160 | 32 | 2 | 75 | ~2.3k |
+| `high` | 220 | 64 | 1 | 75 | ~4k |
+| `ultra` | 280 | 256 | 0 | 60 | ~7.7k (auto-shrunk under the ceiling) |
+
+```bash
+python img2gdlvl.py gt3rs.webp --quality ultra -o gt3rs.gdlvl
+```
+
 ## Usage
 
 ```bash
@@ -57,6 +79,7 @@ python img2gdlvl.py photo.png --no-outline --width 300 --colors 256 --dither -o 
 
 | Flag | Default | Description |
 |---|---|---|
+| `--quality` | off | preset bundle: `low`, `medium`, `high` or `ultra` (see table above) |
 | `--width` | 140 | grid width in blocks (higher = more detail, more objects) |
 | `--colors` | 96 | palette size / color channels (max 900) |
 | `--object-id` | 3627 | object used for rectangular regions (3627 = flat 2.2 Square, 1 = classic block) |

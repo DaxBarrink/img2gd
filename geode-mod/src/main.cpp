@@ -1,0 +1,309 @@
+#include <Geode/Geode.hpp>
+#include <Geode/modify/EditorUI.hpp>
+#include <Geode/ui/Notification.hpp>
+#include <Geode/ui/Popup.hpp>
+#include <Geode/ui/TextInput.hpp>
+#include <Geode/utils/async.hpp>
+#include <Geode/utils/file.hpp>
+
+#include "pipeline.hpp"
+
+using namespace geode::prelude;
+using namespace i2gd;
+
+namespace {
+
+constexpr int kChunkSize = 500;
+constexpr int kHostTag = 0x1338;
+constexpr int kLabelTag = 0x1337;
+
+std::string objectString(ObjectSpec const& o) {
+    std::string hsv = rgbToHsvString(o.r, o.g, o.b);
+    return fmt::format(
+        "1,{},2,{},3,{},41,{},42,{},128,{},129,{}",
+        o.id, o.x, o.y, hsv, hsv, o.scaleX, o.scaleY
+    );
+}
+
+std::vector<std::string> buildChunks(std::vector<ObjectSpec> const& objects, int& total) {
+    std::vector<std::string> chunks;
+    std::string current;
+    int count = 0;
+    total = 0;
+    for (auto const& obj : objects) {
+        if (count == kChunkSize) {
+            chunks.push_back(std::move(current));
+            current.clear();
+            count = 0;
+        }
+        if (count > 0) current += ";";
+        current += objectString(obj);
+        ++count;
+        ++total;
+    }
+    if (count > 0) chunks.push_back(std::move(current));
+    return chunks;
+}
+
+std::string fileNameOf(std::string const& path) {
+    auto pos = path.find_last_of("/\\");
+    return pos == std::string::npos ? path : path.substr(pos + 1);
+}
+
+// Places parsed object strings into the editor a chunk per frame so the game
+// stays responsive and shows live progress.
+class PlacementHost : public CCNode {
+public:
+    static PlacementHost* create(EditorUI* ui, std::vector<std::string> chunks, int total) {
+        auto ret = new PlacementHost();
+        ret->m_ui = ui;
+        ret->m_chunks = std::move(chunks);
+        ret->m_total = total;
+        ret->autorelease();
+        ret->scheduleUpdate();
+        ui->addChild(ret, 9999);
+
+        auto winSize = CCDirector::get()->getWinSize();
+        auto label = CCLabelBMFont::create("Image to GD: 0", "bigFont.fnt");
+        label->setPosition({ winSize.width / 2.f, winSize.height - 60.f });
+        label->setTag(kLabelTag);
+        ui->addChild(label, 9999);
+        ret->m_label = label;
+        return ret;
+    }
+
+    static PlacementHost* runningIn(EditorUI* ui) {
+        return static_cast<PlacementHost*>(ui->getChildByTag(kHostTag));
+    }
+
+    void update(float) override {
+        if (!m_ui || !m_ui->m_editorLayer) {
+            finish("Image to GD: editor closed");
+            return;
+        }
+        if (m_chunks.empty()) {
+            finish(fmt::format("Image to GD: done ({} objects)", m_placed));
+            return;
+        }
+
+        std::string chunk = std::move(m_chunks.front());
+        m_chunks.erase(m_chunks.begin());
+
+        auto lel = m_ui->m_editorLayer;
+        size_t before = lel->m_objects ? lel->m_objects->count() : 0;
+        lel->createObjectsFromString(chunk, false, false);
+        size_t after = lel->m_objects ? lel->m_objects->count() : 0;
+
+        if (after <= before) {
+            finish("Image to GD: object limit reached");
+            return;
+        }
+        m_placed += static_cast<int>(after - before);
+
+        if (m_label) {
+            m_label->setString(
+                fmt::format("Image to GD: {}/{}", m_placed, m_total).c_str()
+            );
+        }
+    }
+
+private:
+    void finish(std::string const& message) {
+        if (m_label) {
+            m_label->setString(message.c_str());
+            m_label->runAction(CCSequence::create(
+                CCDelayTime::create(2.f),
+                CCFadeOut::create(0.5f),
+                nullptr
+            ));
+            m_label = nullptr;
+        }
+        Notification::create(message, NotificationIcon::Success, 2.f)->post();
+        this->unscheduleUpdate();
+        this->removeFromParentAndCleanup(true);
+    }
+
+    Ref<EditorUI> m_ui;
+    Ref<CCLabelBMFont> m_label;
+    std::vector<std::string> m_chunks;
+    int m_total = 0;
+    int m_placed = 0;
+};
+
+class ImportPopup : public geode::Popup<> {
+public:
+    static ImportPopup* create() {
+        auto ret = new ImportPopup();
+        if (ret->init(360.f, 240.f)) {
+            ret->autorelease();
+            return ret;
+        }
+        delete ret;
+        return nullptr;
+    }
+
+protected:
+    bool setup() override {
+        this->setTitle("Image to GD");
+
+        auto menu = CCMenu::create();
+        m_mainLayer->addChild(menu);
+
+        for (int i = 0; i < 4; ++i) {
+            auto spr = ButtonSprite::create(kPresetNames[i], "bigFont.fnt", "GJ_button_05.png", 0.5f);
+            auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(ImportPopup::onPreset));
+            btn->setTag(i);
+            btn->setPosition({ 60.f + i * 80.f, 195.f });
+            menu->addChild(btn);
+        }
+
+        m_widthInput = TextInput::create(150.f, "Width (blocks)", "bigFont.fnt");
+        m_widthInput->setString("160");
+        m_widthInput->setCommonFilter(CommonFilter::Uint);
+        m_widthInput->setPosition({ 100.f, 140.f });
+        m_mainLayer->addChild(m_widthInput);
+
+        m_colorsInput = TextInput::create(150.f, "Colors", "bigFont.fnt");
+        m_colorsInput->setString("32");
+        m_colorsInput->setCommonFilter(CommonFilter::Uint);
+        m_colorsInput->setPosition({ 260.f, 140.f });
+        m_mainLayer->addChild(m_colorsInput);
+
+        m_status = CCLabelBMFont::create("No image selected", "bigFont.fnt");
+        m_status->setScale(0.5f);
+        m_status->setPosition({ 180.f, 100.f });
+        m_mainLayer->addChild(m_status);
+
+        auto pickSpr = ButtonSprite::create("Pick Image", "bigFont.fnt", "GJ_button_04.png", 0.65f);
+        auto pickBtn = CCMenuItemSpriteExtra::create(pickSpr, this, menu_selector(ImportPopup::onPick));
+        pickBtn->setPosition({ 110.f, 60.f });
+        menu->addChild(pickBtn);
+
+        auto importSpr = ButtonSprite::create("Import", "bigFont.fnt", "GJ_button_01.png", 0.65f);
+        auto importBtn = CCMenuItemSpriteExtra::create(importSpr, this, menu_selector(ImportPopup::onImport));
+        importBtn->setPosition({ 250.f, 60.f });
+        menu->addChild(importBtn);
+
+        return true;
+    }
+
+    void onPreset(CCObject* sender) {
+        int i = static_cast<int>(sender->getTag());
+        if (i < 0 || i > 3) return;
+        m_widthInput->setString(std::to_string(kPresetWidths[i]));
+        m_colorsInput->setString(std::to_string(kPresetColors[i]));
+        m_smooth = kPresetSmooth[i];
+        m_threshold = kPresetThreshold[i];
+        m_maxScale = kPresetMaxScale[i];
+    }
+
+    void onPick(CCObject*) {
+        geode::async::spawn(
+            geode::utils::file::pick(
+                geode::utils::file::PickMode::OpenFile,
+                {
+                    std::nullopt,
+                    { { "Images", { "*.png", "*.jpg", "*.jpeg", "*.webp", "*.tiff" } } }
+                }
+            ),
+            [this](geode::utils::file::PickResult result) {
+                if (result.isErr()) return;
+                auto& picked = result.unwrap();
+                if (!picked) return;
+                m_imagePath = picked->string();
+                if (m_status) {
+                    m_status->setString(fileNameOf(m_imagePath).c_str());
+                }
+            }
+        );
+    }
+
+    void onImport(CCObject*) {
+        if (m_imagePath.empty()) {
+            Notification::create("Pick an image first", NotificationIcon::Warning, 1.5f)->post();
+            return;
+        }
+        auto ui = EditorUI::get();
+        if (!ui || !ui->m_editorLayer) {
+            Notification::create("Open the editor first", NotificationIcon::Warning, 1.5f)->post();
+            return;
+        }
+        if (PlacementHost::runningIn(ui)) {
+            Notification::create("Already importing", NotificationIcon::Warning, 1.5f)->post();
+            return;
+        }
+
+        std::vector<uint8_t> rgba;
+        int w = 0, h = 0;
+        if (!decodeImageFile(m_imagePath, rgba, w, h)) {
+            Notification::create("Failed to load image", NotificationIcon::Error, 1.5f)->post();
+            return;
+        }
+
+        Settings s;
+        s.width = std::clamp(parseUint(m_widthInput->getString(), 160), 20, 300);
+        s.colors = std::clamp(parseUint(m_colorsInput->getString(), 32), 2, 256);
+        s.smooth = m_smooth;
+        s.outlineThreshold = m_threshold;
+        s.maxScale = m_maxScale;
+
+        auto result = convertImage(std::move(rgba), w, h, s);
+        if (result.objects.empty()) {
+            Notification::create("Image is empty", NotificationIcon::Warning, 1.5f)->post();
+            return;
+        }
+
+        int total = 0;
+        auto chunks = buildChunks(result.objects, total);
+        auto host = PlacementHost::create(ui, std::move(chunks), total);
+        host->setTag(kHostTag);
+
+        log::info("Image to GD: {}x{} grid, {} objects", result.gridWidth, result.gridHeight, total);
+        this->onClose(this);
+    }
+
+    static int parseUint(std::string const& str, int fallback) {
+        try {
+            return std::stoi(str);
+        } catch (...) {
+            return fallback;
+        }
+    }
+
+    static constexpr char const* kPresetNames[4] = { "LOW", "MEDIUM", "HIGH", "ULTRA" };
+    static constexpr int kPresetWidths[4] = { 100, 160, 220, 280 };
+    static constexpr int kPresetColors[4] = { 16, 32, 64, 256 };
+    static constexpr int kPresetSmooth[4] = { 2, 2, 1, 0 };
+    static constexpr int kPresetThreshold[4] = { 90, 75, 75, 60 };
+    static constexpr int kPresetMaxScale[4] = { 8, 4, 4, 3 };
+
+    std::string m_imagePath;
+    TextInput* m_widthInput = nullptr;
+    TextInput* m_colorsInput = nullptr;
+    CCLabelBMFont* m_status = nullptr;
+    int m_smooth = 2;
+    int m_threshold = 75;
+    int m_maxScale = 4;
+};
+
+class $modify(ImageToGDEditorUI, EditorUI) {
+    bool init(LevelEditorLayer* layer) {
+        if (!EditorUI::init(layer)) return false;
+
+        auto winSize = CCDirector::get()->getWinSize();
+        auto menu = CCMenu::create();
+        menu->setPosition({ 0.f, 0.f });
+        auto spr = ButtonSprite::create("Import Image", "bigFont.fnt", "GJ_button_05.png", 0.55f);
+        auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(ImageToGDEditorUI::onImportImage));
+        btn->setPosition({ winSize.width - 45.f, 90.f });
+        menu->addChild(btn);
+        this->addChild(menu, 100);
+        return true;
+    }
+
+    void onImportImage(CCObject*) {
+        ImportPopup::create()->show();
+    }
+};
+
+}

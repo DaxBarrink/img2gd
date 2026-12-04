@@ -8,7 +8,7 @@
     },
     "id": "daxbarrink.img2gd",
     "name": "Image to GD",
-    "version": "v1.1.0",
+    "version": "v1.2.0",
     "developer": "DaxBarrink",
     "description": "Import any image into the level editor as Geometry Dash objects",
     "links": {

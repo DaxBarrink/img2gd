@@ -50,15 +50,24 @@ std::string fileNameOf(std::string const& path) {
     return pos == std::string::npos ? path : path.substr(pos + 1);
 }
 
+// Alt-tabbing around the native file dialog can leave the GL viewport in a
+// stale size (especially in fullscreen / Proton); re-applying the current
+// projection re-derives it from the real frame size.
+void refreshProjection() {
+    auto dir = CCDirector::get();
+    dir->setProjection(dir->getProjection());
+}
+
 // Places parsed object strings into the editor a chunk per frame so the game
 // stays responsive and shows live progress.
 class PlacementHost : public CCNode {
 public:
-    static PlacementHost* create(EditorUI* ui, std::vector<std::string> chunks, int total) {
+    static PlacementHost* create(EditorUI* ui, std::vector<std::string> chunks, int total, CCPoint center) {
         auto ret = new PlacementHost();
         ret->m_ui = ui;
         ret->m_chunks = std::move(chunks);
         ret->m_total = total;
+        ret->m_center = center;
         ret->autorelease();
         ret->scheduleUpdate();
         ui->addChild(ret, 9999);
@@ -78,11 +87,11 @@ public:
 
     void update(float) override {
         if (!m_ui || !m_ui->m_editorLayer) {
-            finish("Image to GD: editor closed");
+            finish(false);
             return;
         }
         if (m_chunks.empty()) {
-            finish(fmt::format("Image to GD: done ({} objects)", m_placed));
+            finish(true);
             return;
         }
 
@@ -95,7 +104,7 @@ public:
         size_t after = lel->m_objects ? lel->m_objects->count() : 0;
 
         if (after <= before) {
-            finish("Image to GD: object limit reached");
+            finish(false, "Image to GD: object limit reached");
             return;
         }
         m_placed += static_cast<int>(after - before);
@@ -108,7 +117,13 @@ public:
     }
 
 private:
-    void finish(std::string const& message) {
+    void finish(bool ok, std::string const& overrideMessage = "") {
+        std::string message = overrideMessage.empty()
+            ? fmt::format("Image to GD: done ({} objects)", m_placed)
+            : overrideMessage;
+        if (ok && m_placed > 0) {
+            centerCameraOnArt();
+        }
         if (m_label) {
             m_label->setString(message.c_str());
             m_label->runAction(CCSequence::create(
@@ -118,14 +133,31 @@ private:
             ));
             m_label = nullptr;
         }
-        Notification::create(message, NotificationIcon::Success, 2.f)->show();
+        Notification::create(
+            message,
+            ok ? NotificationIcon::Success : NotificationIcon::Warning,
+            2.f
+        )->show();
         this->unscheduleUpdate();
         this->removeFromParentAndCleanup(true);
+    }
+
+    void centerCameraOnArt() {
+        auto lel = m_ui ? m_ui->m_editorLayer : nullptr;
+        if (!lel || !lel->m_objectLayer) return;
+        auto ol = lel->m_objectLayer;
+        float s = ol->getScale();
+        auto winSize = CCDirector::get()->getWinSize();
+        ol->setPosition({
+            winSize.width / 2.f - m_center.x * s,
+            winSize.height / 2.f - m_center.y * s
+        });
     }
 
     Ref<EditorUI> m_ui;
     Ref<CCLabelBMFont> m_label;
     std::vector<std::string> m_chunks;
+    CCPoint m_center;
     int m_total = 0;
     int m_placed = 0;
 };
@@ -142,6 +174,9 @@ public:
         delete ret;
         return nullptr;
     }
+
+public:
+    void setPauseLayer(EditorPauseLayer* pause) { m_pause = pause; }
 
 protected:
     void buildContent() {
@@ -206,6 +241,7 @@ protected:
                 }
             ),
             [this](geode::utils::file::PickResult result) {
+                refreshProjection();
                 if (result.isErr()) return;
                 auto& picked = result.unwrap();
                 if (!picked) return;
@@ -254,11 +290,18 @@ protected:
 
         int total = 0;
         auto chunks = buildChunks(result.objects, total);
-        auto host = PlacementHost::create(ui, std::move(chunks), total);
+        CCPoint center {
+            result.gridWidth * 30.f / 2.f,
+            105.f + result.gridHeight * 30.f / 2.f
+        };
+        auto host = PlacementHost::create(ui, std::move(chunks), total, center);
         host->setTag(kHostTag);
 
         log::info("Image to GD: {}x{} grid, {} objects", result.gridWidth, result.gridHeight, total);
         this->onClose(this);
+        if (m_pause) {
+            m_pause->keyBackClicked();
+        }
     }
 
     static int parseUint(std::string const& str, int fallback) {
@@ -277,6 +320,7 @@ protected:
     static constexpr int kPresetMaxScale[4] = { 8, 4, 4, 3 };
 
     std::string m_imagePath;
+    EditorPauseLayer* m_pause = nullptr;
     TextInput* m_widthInput = nullptr;
     TextInput* m_colorsInput = nullptr;
     CCLabelBMFont* m_status = nullptr;
@@ -304,7 +348,10 @@ class $modify(ImageToGDEditorPauseLayer, EditorPauseLayer) {
     }
 
     void onImportImage(CCObject*) {
-        ImportPopup::create()->show();
+        auto popup = ImportPopup::create();
+        if (!popup) return;
+        popup->setPauseLayer(this);
+        popup->show();
     }
 };
 
